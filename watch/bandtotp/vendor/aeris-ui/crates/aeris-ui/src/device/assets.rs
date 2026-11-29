@@ -494,9 +494,12 @@ pub fn ensure_files(entries: &[(&str, &[u8])]) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn ensure_cached_bitmap(ctx: *const CanopusContext, name: &str) -> Option<()> {
-    if !PACKED_RESOURCES || !name.starts_with("aeris-") {
+    if !PACKED_RESOURCES {
         return Some(());
     }
+    // Both aeris-* bitmaps and non-aeris STOCK bitmaps are stored as
+    // {name}.lz4 package resources when PACKED_RESOURCES is set.
+    // Unpack into the module data directory on first use.
     if fs::stat(ctx, name).is_ok() {
         return Some(());
     }

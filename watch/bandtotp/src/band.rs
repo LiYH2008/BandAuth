@@ -173,15 +173,13 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
         state.expiry_timer = expiry_timer;
         state.clock = Clock::new();
         if sync_available {
-            if let Err(error) = connect::listen(context, receive, null_mut()) {
-                state.context = null();
-                state.timer = -1;
+            if connect::listen(context, receive, null_mut()).is_err() {
+                // Connect is optional; a listen failure means sync is
+                // unavailable this session but the TOTP display still works.
+                // Destroy the expiry timer since there is no sync session to
+                // expire, and fall through with sync disabled.
+                unsafe { (time.timer_destroy)(ctx, expiry_timer) };
                 state.expiry_timer = -1;
-                unsafe {
-                    (time.timer_destroy)(ctx, timer);
-                    (time.timer_destroy)(ctx, expiry_timer);
-                }
-                return error;
             }
         }
         0
