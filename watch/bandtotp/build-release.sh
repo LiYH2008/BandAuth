@@ -32,24 +32,41 @@ trap 'rm -rf -- "$prepared" "$candidate"; rm -f -- "$staged"' EXIT
 
 cargo run --quiet --locked --manifest-path "$aeris_root/Cargo.toml" -p aeris-theme-build -- \
   package "$target" "$app_root/aeris.config.toml" "$manifest" "$staged" "$prepared" \
-  "$app_root/aeris-bitmaps.toml" "$app_root/pack-bitmaps.mjs" assets/bandtotp-mark-large.bin
+  "$app_root/aeris-bitmaps.toml" "$app_root/pack-bitmaps.mjs"
 
-# Copy non-aeris STOCK bitmap .lz4 files into the prepared output directory and
-# append them to the staged manifest so canopus installs them alongside the
-# aeris-{hash}.bin.lz4 resources. ensure_cached_bitmap resolves them on first use.
+# Copy the non-aeris STOCK bitmap .lz4 files that BandAuth actually
+# references at runtime (screen + aeris-ui components it uses) into the
+# prepared output directory and append them to the staged manifest so
+# canopus installs them alongside the aeris-{hash}.bin.lz4 resources.
+# ensure_cached_bitmap resolves them on first use. The package must stay
+# under 1,000,000 bytes, so this is an allowlist, not a glob.
 aeris_assets="$aeris_root/crates/aeris-ui/assets"
 prepared_common="$prepared/common"
 mkdir -p "$prepared_common"
-for lz4 in "$aeris_assets"/*.bin.lz4; do
-  base="${lz4##*/}"
-  case "$base" in aeris-*) continue;; esac
-  case "$base" in band11-*) [ "$suffix" = "11" ] || continue;; esac
-  cp -- "$lz4" "$prepared_common/$base"
+stock_common="timer-detail-track
+timer-ring-detail-0 timer-ring-detail-1 timer-ring-detail-2 timer-ring-detail-3
+timer-ring-detail-start timer-ring-detail-ends-0 timer-ring-detail-ends-1
+header-background header-icon-back header-icon-x"
+stock_10pro_extra="header-left header-right stop-slider-fore
+round-standard-glass-neutral round-standard-glass-accent
+header-button-about header-button-black header-button-primary
+header-icon-add header-icon-add-orange header-icon-settings"
+stock_11_extra="footer-background
+round-bottom-glass-neutral round-bottom-glass-accent
+band11-slide-arrow band11-slide-glass"
+if [ "$suffix" = "11" ]; then
+  stock_list="$stock_common $stock_11_extra"
+else
+  stock_list="$stock_common $stock_10pro_extra"
+fi
+for name in $stock_list; do
+  cp -- "$aeris_assets/$name.bin.lz4" "$prepared_common/$name.bin.lz4"
 done
 # Append the copied .lz4 resources to the staged manifest's [resources] files list.
-# The prepared/ directory is exposed to canopus as the manifest's sibling directory.
+# toml::to_string emits the array inline or multi-line; match the files = [ ... ]
+# entry under [resources] and append entries before its closing bracket.
 python3 -I - "$staged" "$prepared" <<'PYEOF'
-import sys, os, pathlib
+import sys, os, pathlib, re
 staged, prepared = sys.argv[1], sys.argv[2]
 common = pathlib.Path(prepared) / "common"
 files = sorted(common.glob("*.bin.lz4"))
@@ -57,28 +74,17 @@ if not files:
     sys.exit(0)
 staged_dir = pathlib.Path(staged).parent
 rel_common = os.path.relpath(common, staged_dir)
-lines = pathlib.Path(staged).read_text().splitlines(keepends=True)
-# Find the closing ] of the resources.files array and insert entries before it.
-# The staged TOML has one entry per line; find the last line before the ].
-in_resources = False
-in_files = False
-insert_at = None
-for i, line in enumerate(lines):
-    stripped = line.strip()
-    if stripped == "[resources]":
-        in_resources = True
-    elif stripped.startswith("[") and stripped != "[resources]":
-        in_resources = False
-    if in_resources and stripped.startswith("files"):
-        in_files = True
-    if in_files and stripped == "]":
-        insert_at = i
-        break
-if insert_at is None:
-    sys.exit(0)
-additions = [f'  "{rel_common}/{f.name}",\n' for f in files]
-lines[insert_at:insert_at] = additions
-pathlib.Path(staged).write_text("".join(lines))
+text = pathlib.Path(staged).read_text()
+additions = "".join(f'  "{rel_common}/{f.name}",\n' for f in files)
+pattern = re.compile(r"(\[resources\][^\[]*?files\s*=\s*\[)([^\]]*)(\])", re.S)
+m = pattern.search(text)
+if m is None:
+    sys.exit(1)
+entries = m.group(2).rstrip()
+if entries and not entries.endswith(","):
+    entries += ","
+new_body = "\n" + entries + additions.rstrip("\n") + " "
+pathlib.Path(staged).write_text(text[:m.start(2)] + new_body + text[m.end(2):])
 PYEOF
 AERIS_PACKED_RESOURCES=1 AERIS_PACKAGED_BITMAPS=1 AERIS_COMPILED_THEME="$prepared/aeris_theme.rs" \
   "$canopus_cli" package --build --manifest "$staged" --output "$candidate/release.canopus"

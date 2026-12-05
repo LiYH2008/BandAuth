@@ -26,6 +26,8 @@ use crate::{
 
 const TICK_MS: u32 = 250;
 const APP_NAME: &core::ffi::CStr = c"BandAuth";
+const LAUNCHER_ICON: &str = "bandtotp-mark-large.bin";
+const LAUNCHER_ICON_PATH: &core::ffi::CStr = c"/data/canopus/m.bandtotp/bandtotp-mark-large.bin";
 
 struct Clock {
     last: Option<u32>,
@@ -486,19 +488,17 @@ extern "C" fn publish(ctx: *const ContextV1, stage: u32) -> i32 {
                 (*page).on_ui_destroy = destroy as *const () as Obj;
             }
             let pages = [page.cast::<c_void>()];
-            let mut icon_path = [0; 96];
-            let icon = match fs::resolve_data_path(
-                ctx.cast(),
-                "bandtotp-mark-large.bin",
-                &mut icon_path[..95],
-            ) {
-                Ok(_) => icon_path.as_ptr().cast(),
-                Err(_) => null(),
-            };
+            // Write the launcher icon into the module data dir so the launcher can read it.
+            // ensure_files decompresses the embedded .lz4 on first use and skips if already
+            // present (checked by decoded_len / file size), making this idempotent.
+            assets::ensure_files(&[(
+                LAUNCHER_ICON,
+                include_bytes!("../assets/bandtotp-mark-large.bin.lz4"),
+            )]);
             let entry = AppEntryV1 {
                 struct_size: size_of::<AppEntryV1>() as u32,
                 label: APP_NAME.as_ptr(),
-                icon,
+                icon: LAUNCHER_ICON_PATH.as_ptr(),
                 pages: pages.as_ptr(),
                 page_count: pages.len() as u32,
             };
