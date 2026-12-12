@@ -74,6 +74,10 @@ cargo aeris-devbox watch/bandtotp/aeris.config.toml
 
 当前 Canopus SDK 的 target-private 原生页面后端尚未包含 REDMI Watch 6，因此 RW6 仅用于 DevBox 预览，不生成原生发布包。
 
+## 许可证
+
+BandAuth 手环模块及配套插件的自有代码采用 [GNU GPL v3 或后续版本](LICENSE)（`GPL-3.0-or-later`）。第三方依赖、字体和素材仍遵循各自的许可证；品牌图标的授权与署名见下方链接。
+
 ## 致谢与素材
 
 - 开发：其核。特别感谢安龙。
