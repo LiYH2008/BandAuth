@@ -6,11 +6,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bandtotp_core::{MAX_ENTRIES, MAX_UNIX_MS, MIN_UNIX_MS, wire};
+use bandtotp_core::{MAX_ENTRIES, MAX_UNIX_MS, MIN_UNIX_MS};
 use serde_json::Value;
 
 mod about;
 mod formats;
+mod icons;
 mod screen;
 mod sync;
 
@@ -24,7 +25,7 @@ use astrobox::psys_host_v4::{canopusconnect as host_connect, device, dialog, tim
 use exports::astrobox::psys_plugin_v4::{canopusconnect, event, lifecycle};
 use sync::{Failure, Next, Operation, Pending, Step};
 
-const MODULE_NAME: &str = "bandtotp";
+const MODULE_NAME: &str = "bandauth";
 const SYNC_TIMEOUT_MS: u64 = 5_000;
 
 static NEXT_TX: LazyLock<AtomicU32> = LazyLock::new(|| {
@@ -54,6 +55,7 @@ struct AppState {
     snapshot: Option<Snapshot>,
     selecting: bool,
     selection: u32,
+    order: Option<Vec<u8>>,
     draft: String,
     draft_epoch: u32,
     draft_too_large: bool,
@@ -71,6 +73,7 @@ impl AppState {
         self.snapshot = None;
         self.selecting = false;
         self.selection = 0;
+        self.order = None;
     }
 
     fn set_status(&mut self, message: impl Into<String>, error: bool) {
@@ -138,12 +141,9 @@ impl canopusconnect::Guest for Plugin {
         let canopusconnect::Payload::Binary(bytes) = payload else {
             return;
         };
-        let Ok(message) = wire::decode(&bytes) else {
-            return;
-        };
         let action = lock_state().pending.as_mut().and_then(|pending| {
             pending
-                .acknowledge(&addr, message)
+                .receive(&addr, &bytes)
                 .map(|(timer, next)| (pending.tx, timer, next))
         });
         if let Some((tx, timer_id, next)) = action {
@@ -165,10 +165,51 @@ async fn handle_click(id: &str) {
         }
         let (action, message) = match id {
             "read" | "read-selected" => (true, "正在检查手环连接…"),
-            "import-submit" | "import-file" if state.snapshot.is_some() && !state.selecting => {
+            "import-submit" | "import-file"
+                if state.snapshot.is_some() && !state.selecting && state.order.is_none() =>
+            {
                 (true, "")
             }
             "delete-selected" if state.selecting && state.selection != 0 => (true, ""),
+            "reorder-start" if !state.selecting && state.order.is_none() => {
+                let Some(list) = &state.snapshot else {
+                    return;
+                };
+                if list.labels.len() < 2 {
+                    return;
+                }
+                state.order = Some((0..list.labels.len() as u8).collect());
+                (false, "")
+            }
+            "reorder-cancel" if state.order.is_some() => {
+                state.order = None;
+                (false, "")
+            }
+            "reorder-save" if state.order.as_deref().is_some_and(order_changed) => {
+                (true, "正在保存手环排序…")
+            }
+            _ if state.order.is_some() => {
+                let Some((snapshot, index, up)) = move_request(id) else {
+                    return;
+                };
+                if !state.snapshot.as_ref().is_some_and(|list| list.id == snapshot) {
+                    return;
+                }
+                let order = state.order.as_mut().unwrap();
+                let Some(position) = order.iter().position(|&item| item == index) else {
+                    return;
+                };
+                let adjacent = if up {
+                    position.checked_sub(1)
+                } else {
+                    Some(position + 1)
+                };
+                let Some(adjacent) = adjacent.filter(|&item| item < order.len()) else {
+                    return;
+                };
+                order.swap(position, adjacent);
+                (false, "")
+            }
             "select-mode"
                 if state
                     .snapshot
@@ -220,6 +261,7 @@ async fn handle_click(id: &str) {
         "read" | "read-selected" => read_device(id == "read-selected").await,
         "import-submit" | "import-file" => append_entries(id == "import-file").await,
         "delete-selected" => delete_entries().await,
+        "reorder-save" => reorder_entries().await,
         _ => unreachable!(),
     };
     match result {
@@ -244,6 +286,21 @@ fn input_value(payload: &str) -> Option<String> {
 fn card_selection(id: &str) -> Option<(u64, usize)> {
     let (snapshot, index) = id.strip_prefix("entry-")?.split_once('-')?;
     Some((snapshot.parse().ok()?, index.parse().ok()?))
+}
+
+fn move_request(id: &str) -> Option<(u64, u8, bool)> {
+    let (direction, rest) = id.strip_prefix("reorder-")?.split_once('-')?;
+    let up = match direction {
+        "up" => true,
+        "down" => false,
+        _ => return None,
+    };
+    let (snapshot, index) = rest.split_once('-')?;
+    Some((snapshot.parse().ok()?, index.parse().ok()?, up))
+}
+
+fn order_changed(order: &[u8]) -> bool {
+    order.iter().copied().ne(0..order.len() as u8)
 }
 
 fn all_entries(count: usize) -> u32 {
@@ -362,13 +419,6 @@ async fn append_entries(from_file: bool) -> Result<Option<Pending>, String> {
         state.draft.as_bytes().to_vec()
     };
     let entries = formats::auto_import(&bytes)?;
-    let free = MAX_ENTRIES - list.labels.len();
-    if entries.len() > free {
-        return Err(format!(
-            "要添加 {} 项，但手环只剩 {free} 个位置。",
-            entries.len()
-        ));
-    }
     unix_time_ms()?;
     require_connection(&target.addr).await?;
     let pending = Pending::append(target.addr, next_tx(), list.id, &entries)
@@ -413,6 +463,13 @@ async fn delete_entries() -> Result<Option<Pending>, String> {
     }
     require_connection(&target.addr).await?;
     Ok(Some(Pending::delete(target.addr, next_tx(), list.id, mask)))
+}
+
+async fn reorder_entries() -> Result<Option<Pending>, String> {
+    let (target, list) = current_band()?;
+    let order = lock_state().order.clone().ok_or("没有待保存的排序。")?;
+    require_connection(&target.addr).await?;
+    Ok(Some(Pending::reorder(target.addr, next_tx(), list.id, &order)))
 }
 
 fn fail_local(error: String) {
@@ -507,7 +564,8 @@ async fn finish_sync(tx: u32, result: Result<(), String>) -> Option<u32> {
         let clear_draft = std::mem::take(&mut state.clear_draft_on_success);
         match (pending.operation, result) {
             (Operation::Read, Ok(())) => {
-                state.set_status(notice, false);
+                let (icons, warning) = pending.icon_notice();
+                state.set_status(notice + &icons, warning);
                 state.snapshot = Some(Snapshot {
                     id: pending.snapshot,
                     labels: pending.labels,
@@ -532,9 +590,16 @@ async fn finish_sync(tx: u32, result: Result<(), String>) -> Option<u32> {
                             state.draft.clear();
                             state.draft_epoch = state.draft_epoch.wrapping_add(1);
                         }
-                        format!("已添加 {count} 项。")
+                        let skipped = pending.duplicates;
+                        let added = count - skipped;
+                        if skipped == 0 {
+                            format!("已添加 {added} 项。")
+                        } else {
+                            format!("已添加 {added} 项，已跳过 {skipped} 项重复验证码。")
+                        }
                     }
                     Operation::Delete(count) => format!("已删除 {count} 项。"),
+                    Operation::Reorder => "已保存手环上的排序。".to_owned(),
                     Operation::Read => unreachable!(),
                 };
                 let read_tx = next_tx();
@@ -579,6 +644,9 @@ fn sync_error(error: Failure) -> String {
     use bandtotp_core::sync::{ACK_FULL, ACK_NO_TRANSACTION, ACK_STALE, ACK_STORAGE_FAILED};
 
     match error {
+        Failure::Unconfirmed {
+            step: Step::Reorder, ..
+        } => "手环未确认排序。请重新读取列表；如果仍不生效，请更新手环模块。",
         Failure::Device {
             status: ACK_STALE | ACK_NO_TRANSACTION,
             ..
@@ -598,7 +666,7 @@ fn sync_error(error: Failure) -> String {
         Failure::Unconfirmed {
             step: Step::List(_),
             ..
-        } => "未能读取手环列表。请检查连接，并确认手环模块已更新到 0.1.8 或更新版本。",
+        } => "未能读取手环列表。请检查连接，并确认已安装模块 ID 为 bandauth 的手环包。",
         Failure::Unconfirmed {
             step: Step::Commit | Step::Delete,
             ..

@@ -1,4 +1,4 @@
-use aeris_ui::device::{self, assets, lv::Obj};
+use aeris_ui::device::{self, assets, lv, lv::Obj, page};
 use bandtotp_core::{
     sync::{SyncReceiver, TRANSACTION_TIMEOUT_MS},
     MAX_UNIX_MS, MIN_UNIX_MS,
@@ -10,7 +10,10 @@ use canopus_abi::{
     FLAG_REQUIRES_UI_DISPATCHER, SVC_CONNECT, SVC_FS, SVC_LAUNCHER, SVC_TIME,
 };
 use canopus_runtime::{connect, fs};
-use canopus_target_private::{activity_finish, firmware_page_descriptor, lvx_event_get_user_data};
+use canopus_target_private::{
+    activity_finish, canopus_fw_clock_gettime, firmware_page_descriptor, lvx_event_get_user_data,
+    stock_timespec_t,
+};
 use core::{
     cell::RefCell,
     ffi::c_void,
@@ -19,14 +22,34 @@ use core::{
 };
 
 use crate::{
+    icons::{self, Upload},
     screen::{self, Screen, ScreenActions},
     services::services_has,
     storage,
 };
 
 const TICK_MS: u32 = 250;
+const CLOCK_REALTIME: u32 = 0;
 const APP_NAME: &core::ffi::CStr = c"BandAuth";
-const LAUNCHER_ICON: &str = "launcher-mark.bin";
+const LAUNCHER_ICON: &str = "launcher-icon-v2.bin";
+pub(crate) const LAUNCHER_ICON_PATH: &core::ffi::CStr = c"/data/canopus/m.bandauth/launcher-icon-v2.bin";
+
+fn firmware_unix_ms() -> Option<u64> {
+    let mut time = stock_timespec_t {
+        tv_sec: -1,
+        tv_nsec: 0,
+    };
+    if unsafe { canopus_fw_clock_gettime(CLOCK_REALTIME, &mut time) } != 0
+        || !(0..1_000_000_000).contains(&time.tv_nsec)
+    {
+        return None;
+    }
+    let seconds = u64::try_from(time.tv_sec).ok()?;
+    if !(MIN_UNIX_MS / 1_000..MAX_UNIX_MS / 1_000).contains(&seconds) {
+        return None;
+    }
+    Some(seconds * 1_000 + time.tv_nsec as u64 / 1_000_000)
+}
 
 struct Clock {
     last: Option<u32>,
@@ -60,6 +83,7 @@ struct State {
     storage_error: bool,
     clock: Clock,
     receiver: SyncReceiver,
+    icon_upload: Option<Upload>,
 }
 
 impl State {
@@ -75,6 +99,7 @@ impl State {
             storage_error: false,
             clock: Clock::new(),
             receiver: SyncReceiver::new(),
+            icon_upload: None,
         }
     }
 
@@ -85,12 +110,7 @@ impl State {
         let monotonic = self
             .clock
             .observe(unsafe { (time.monotonic_ms)(self.context) });
-        let unix_ms = self.receiver.unix_ms(monotonic).or_else(|| {
-            let realtime = unsafe { (time.realtime_ms)(self.context) };
-            (MIN_UNIX_MS..MAX_UNIX_MS)
-                .contains(&realtime)
-                .then_some(realtime)
-        });
+        let unix_ms = self.receiver.unix_ms(monotonic).or_else(firmware_unix_ms);
         if let Some(screen) = &mut self.screen {
             screen.update(
                 self.receiver.vault(),
@@ -130,8 +150,6 @@ extern "C" fn prepare(ctx: *const ContextV1) -> i32 {
     if time(ctx).is_none() || !unsafe { services_has(ctx, SVC_FS, 1) } {
         return -38;
     }
-    unsafe { device::set_context(ctx.cast()) };
-    screen::apply_theme();
     0
 }
 
@@ -166,6 +184,7 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
             -1
         };
         state.receiver.reset_session();
+        state.icon_upload = None;
         state.storage_error = !state
             .receiver
             .load(|vault| storage::load(context, vault).is_ok());
@@ -185,6 +204,9 @@ extern "C" fn activate(ctx: *const ContextV1) -> i32 {
                 return error;
             }
         }
+        // The Supervisor can activate a module without calling prepare.
+        unsafe { device::set_context(context) };
+        screen::apply_theme();
         0
     })
     .unwrap_or(-16)
@@ -211,7 +233,9 @@ pub extern "C" fn canopus_mod_stop(ctx: *const ContextV1) -> i32 {
         state.visible = false;
         state.page = null_mut();
         state.screen = None;
+        unsafe { device::set_context(null()) };
         state.receiver.reset_session();
+        state.icon_upload = None;
         [
             core::mem::replace(&mut state.timer, -1),
             core::mem::replace(&mut state.expiry_timer, -1),
@@ -245,9 +269,25 @@ unsafe extern "C" fn receive(
         if state.context != ctx {
             return None;
         }
+        if let Some(request) = bandtotp_core::icons::read_request(input) {
+            let (reply, published) = icons::receive(ctx.cast(), &state.receiver, &mut state.icon_upload, request);
+            if published {
+                if let Some(screen) = &mut state.screen {
+                    screen.invalidate_icons();
+                }
+                state.render(time);
+            }
+            return Some(reply);
+        }
         let monotonic = state.clock.observe(unsafe { (time.monotonic_ms)(ctx) });
         let revision = state.receiver.revision();
         let previous_activity = state.receiver.transaction_activity_ms();
+        let previous_icons = if matches!(input.get(3), Some(3 | 12)) {
+            state.receiver.vault().iter().map(|entry| bandtotp_core::icons::path(entry.issuer.as_str()))
+                .collect::<heapless::Vec<_, { bandtotp_core::MAX_ENTRIES }>>()
+        } else {
+            heapless::Vec::new()
+        };
         let reply = state.receiver.receive(input, monotonic, |vault| {
             storage::save(ctx.cast(), vault).is_ok()
         });
@@ -263,6 +303,8 @@ unsafe extern "C" fn receive(
             }
         }
         if state.receiver.revision() != revision {
+            state.icon_upload = None;
+            icons::prune(ctx.cast(), &previous_icons, state.receiver.vault());
             state.storage_error = false;
             state.render(time);
         }
@@ -299,16 +341,20 @@ extern "C" fn create(page: *mut firmware_page_descriptor, parent: Obj, _data: Ob
     }
     with_state(|state| {
         let Some(time) = time(state.context) else {
-            return -38;
+            return show_startup_error(parent, "时间服务不可用\0".as_bytes());
         };
-        if !state.registered || state.screen.is_some() || !assets::ensure() {
-            return -5;
+        if !state.registered || state.screen.is_some() {
+            return -16;
         }
-        assets::ensure_fonts();
-        let Some(screen) = Screen::mount(
+        if !assets::ensure() {
+            return show_startup_error(parent, "界面资源初始化失败\0".as_bytes());
+        }
+        // BandAuth uses firmware labels. Aeris also falls back to one for the clock.
+        let Some(mut screen) = Screen::mount(
             parent,
             ScreenActions {
                 on_back: close,
+                on_detail_swipe: detail_swipe,
                 on_select: open_entry,
                 on_about: open_about,
                 on_build_info: open_build_info,
@@ -317,12 +363,13 @@ extern "C" fn create(page: *mut firmware_page_descriptor, parent: Obj, _data: Ob
                 on_cancel_delete: cancel_delete,
             },
         ) else {
-            return -5;
+            return show_startup_error(parent, "界面创建失败\0".as_bytes());
         };
+        screen.set_icon_context(state.context.cast());
         let result = unsafe { (time.timer_start)(state.context, state.timer) };
         if result != 0 {
             screen.remove();
-            return result;
+            return show_startup_error(parent, "验证码定时器启动失败\0".as_bytes());
         }
         state.page = page;
         state.screen = Some(screen);
@@ -331,6 +378,31 @@ extern "C" fn create(page: *mut firmware_page_descriptor, parent: Obj, _data: Ob
         0
     })
     .unwrap_or(-16)
+}
+
+fn show_startup_error(parent: Obj, message: &[u8]) -> i32 {
+    let viewport = device::display_profile().viewport;
+    let root = unsafe { page::screen_in(parent, viewport) };
+    if root.is_null() {
+        return -5;
+    }
+    let safe = viewport.content();
+    let label = unsafe {
+        lv::label(
+            root,
+            message,
+            safe.x + 8,
+            safe.center_y() - 16,
+            safe.w - 16,
+            64,
+            0xFFFFFF,
+            lv::Font::Medium24,
+        )
+    };
+    if label.is_null() {
+        return -5;
+    }
+    0
 }
 
 extern "C" fn resume(page: *mut firmware_page_descriptor) -> i32 {
@@ -393,6 +465,14 @@ extern "C" fn close(_event: Obj) {
     }
 }
 
+extern "C" fn detail_swipe(event: Obj) {
+    with_state(|state| {
+        if let Some(screen) = &mut state.screen {
+            screen.detail_swipe(event);
+        }
+    });
+}
+
 extern "C" fn open_entry(event: Obj) {
     let index = unsafe { lvx_event_get_user_data(event) };
     with_state(|state| {
@@ -451,11 +531,15 @@ extern "C" fn delete_drag(event: Obj) {
         let Some(index) = state.screen.as_ref().and_then(Screen::delete_target) else {
             return;
         };
+        let Some(entry) = state.receiver.vault().get(index) else { return };
+        let previous_icon = bandtotp_core::icons::path(entry.issuer.as_str());
         let context = state.context.cast::<CanopusContext>();
         if state
             .receiver
             .remove_entry(index, |vault| storage::save(context, vault).is_ok())
         {
+            state.icon_upload = None;
+            icons::prune(context, &[previous_icon], state.receiver.vault());
             state.storage_error = false;
             if let Some(screen) = &mut state.screen {
                 let _ = screen.show_list();
@@ -481,7 +565,7 @@ extern "C" fn publish(ctx: *const ContextV1, stage: u32) -> i32 {
             };
             let page = addr_of_mut!(DESCRIPTOR);
             unsafe {
-                (*page).page_name = c"bandtotp_home".as_ptr().cast_mut().cast();
+                (*page).page_name = c"bandauth_home".as_ptr().cast_mut().cast();
                 (*page).on_signal = signal as *const () as Obj;
                 (*page).on_create = create as *const () as Obj;
                 (*page).on_resume = resume as *const () as Obj;
@@ -489,22 +573,17 @@ extern "C" fn publish(ctx: *const ContextV1, stage: u32) -> i32 {
                 (*page).on_ui_destroy = destroy as *const () as Obj;
             }
             let pages = [page.cast::<c_void>()];
-            // The launcher reads the real data directory. Canopus FS reads can
-            // also see bundled resources, so use a name unique to the local copy.
-            let mut icon_path = [0; 96];
-            let icon_ready = assets::ensure_files(&[(
-                LAUNCHER_ICON,
-                include_bytes!("../assets/bandtotp-mark-large.bin.lz4"),
-            )]) && fs::resolve_data_path(ctx.cast(), LAUNCHER_ICON, &mut icon_path[..95]).is_ok();
-            let icon = if icon_ready {
-                icon_path.as_ptr().cast()
-            } else {
-                null()
-            };
+            let icon = include_bytes!("../assets/bandtotp-mark-large.bin");
+            if let Err(error) = fs::write_all(ctx.cast(), LAUNCHER_ICON, icon) {
+                return error;
+            }
+            if !fs::stat(ctx.cast(), LAUNCHER_ICON).is_ok_and(|stat| stat.size == icon.len() as _) {
+                return -5;
+            }
             let entry = AppEntryV1 {
                 struct_size: size_of::<AppEntryV1>() as u32,
                 label: APP_NAME.as_ptr(),
-                icon,
+                icon: LAUNCHER_ICON_PATH.as_ptr(),
                 pages: pages.as_ptr(),
                 page_count: pages.len() as u32,
             };
@@ -542,7 +621,7 @@ pub static canopus_module_descriptor: ModuleDescriptorV1 = ModuleDescriptorV1 {
         | FLAG_REGISTERS_LAUNCHER_ENTRY
         | FLAG_REQUIRES_UI_DISPATCHER
         | FLAG_APP_UNREGISTER_REBOOT_REQUIRED,
-    module_id: pack(b"bandtotp"),
+    module_id: pack(b"bandauth"),
     module_version: pack(env!("CARGO_PKG_VERSION").as_bytes()),
     build_id: pack(concat!("bandauth-", env!("CARGO_PKG_VERSION")).as_bytes()),
     target_id: pack(canopus_target_private::SELECTED_TARGET_ID.as_bytes()),

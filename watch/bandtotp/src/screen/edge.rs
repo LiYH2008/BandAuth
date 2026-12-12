@@ -1,6 +1,6 @@
 use super::{
-    device, lv, lvx_image_set_scale, lvx_object_align, lvx_object_clear_flag, lvx_object_set_size,
-    lvx_set_hidden, Color, DisplayProfile, Obj, Rect, Viewport, STEPS,
+    device, lv, lvx_object_align, lvx_object_clear_flag, lvx_object_set_size, lvx_set_hidden, Color,
+    Obj, Rect, Viewport, STEPS,
 };
 
 const BOTTOM_GAP: i32 = 6;
@@ -26,9 +26,9 @@ struct Art {
 
 impl Art {
     fn for_viewport(viewport: Viewport) -> Self {
-        let (path, (width, height)): (&[u8], _) = if viewport == DisplayProfile::BAND_11.viewport {
+        let (path, (width, height)): (&[u8], _) = if super::is_band11(viewport) {
             (b"edge-11.bin\0", BAND_11_SIZE)
-        } else if viewport == DisplayProfile::REDMI_WATCH.viewport {
+        } else if super::is_redmi(viewport) {
             (b"edge-rw6.bin\0", REDMI_WATCH_SIZE)
         } else {
             (b"edge-10pro.bin\0", BAND_10_PRO_SIZE)
@@ -112,8 +112,10 @@ fn mount_shade(parent: Obj, viewport: Viewport) {
         lvx_object_clear_flag(shade, lv::CLICKABLE | lv::SCROLLABLE);
         lv::style(shade, IMAGE_RECOLOR, Color::Background.resolve());
         lv::style(shade, IMAGE_RECOLOR_OPA, 255);
-        lv::style(shade, lv::TRANSFORM_PIVOT_X, 0);
-        lv::style(shade, lv::TRANSFORM_PIVOT_Y, 0);
-        lvx_image_set_scale(shade, (bounds.w * 256 + width - 1) / width, 256);
+        lv::scale_image_from_top_left(
+            shade,
+            [width, height],
+            Rect::new(bounds.x, bounds.bottom() - height, bounds.w, height),
+        );
     }
 }

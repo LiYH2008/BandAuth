@@ -7,6 +7,7 @@ use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 
+pub mod icons;
 pub mod sync;
 pub mod wire;
 

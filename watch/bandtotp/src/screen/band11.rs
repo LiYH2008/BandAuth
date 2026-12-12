@@ -103,6 +103,18 @@ pub(super) fn mount_detail(
         28,
         2,
     )?;
+    #[cfg(target_arch = "wasm32")]
+    use aeris_ui::devbox::bindings::{lvx_event_add, lvx_object_add_flag};
+    #[cfg(not(target_arch = "wasm32"))]
+    use canopus_target_private::{lvx_event_add, lvx_object_add_flag};
+    let swipe_height = bounds.h - list_footer_inset(viewport)? as i32;
+    unsafe {
+        let swipe = font::clip(parent, bounds.w, swipe_height, 0)?;
+        lvx_object_add_flag(swipe, lv::CLICKABLE | (1 << 13));
+        for code in [1, 3, 8] {
+            lvx_event_add(swipe, actions.on_detail_swipe, code, super::NULL);
+        }
+    }
     mount_footer_action(
         parent,
         edge_slot(viewport),
@@ -203,9 +215,12 @@ fn mount_header(parent: Obj, viewport: Viewport, title: &str) -> Option<i32> {
         ..Default::default()
     };
     let header = unsafe { HeaderBar::new_for_viewport(parent, viewport, title, None, options) }?;
+    if let Some(title) = header.route_title() {
+        title.translate(1);
+    }
     let shade = unsafe { lv::image(header.root(), assets::HEADER_BACKGROUND, 0, 0) };
     if shade.is_null() {
-        return None;
+        return Some(header.height());
     }
     lv::style(shade, IMAGE_RECOLOR, Color::Background.resolve());
     lv::style(shade, IMAGE_RECOLOR_OPA, 255);

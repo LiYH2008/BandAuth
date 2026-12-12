@@ -97,15 +97,28 @@ pub enum Message {
         snapshot: u64,
         mask: u32,
     },
+    Reorder {
+        tx: u32,
+        snapshot: u64,
+        order: Vec<u8, MAX_ENTRIES>,
+    },
 }
 
-fn frame(kind: u8, tx: u32, body: &[u8]) -> Frame {
+pub(crate) fn frame(kind: u8, tx: u32, body: &[u8]) -> Frame {
     let mut bytes = Vec::new();
     let _ = bytes.extend_from_slice(MAGIC);
     let _ = bytes.push(kind);
     let _ = bytes.extend_from_slice(&tx.to_le_bytes());
     let _ = bytes.extend_from_slice(body);
     Frame(bytes)
+}
+
+pub(crate) fn payload(bytes: &[u8], kind: u8) -> Option<(u32, &[u8])> {
+    let (header, body) = bytes.split_at_checked(HEADER)?;
+    if &header[..3] != MAGIC || header[3] != kind || bytes.len() > 480 {
+        return None;
+    }
+    Some((u32::from_le_bytes(header[4..].try_into().ok()?), body))
 }
 
 pub fn begin(tx: u32, count: u8) -> Frame {
@@ -186,6 +199,12 @@ pub fn append(tx: u32, snapshot: u64, count: u8) -> Frame {
     bytes
 }
 
+pub fn reorder(tx: u32, snapshot: u64, order: &[u8]) -> Frame {
+    let mut bytes = frame(15, tx, &snapshot.to_le_bytes());
+    bytes.0.extend_from_slice(order).unwrap();
+    bytes
+}
+
 pub fn delete(tx: u32, snapshot: u64, mask: u32) -> Frame {
     let mut bytes = frame(12, tx, &snapshot.to_le_bytes());
     let _ = bytes.0.extend_from_slice(&mask.to_le_bytes());
@@ -242,7 +261,7 @@ pub fn decode(bytes: &[u8]) -> Result<Message, Error> {
         }
         (5, &[status @ 0..=MAX_STATUS]) => Ok(Message::Ack { tx, status }),
         (6, &[count]) if usize::from(count) <= MAX_ENTRIES => Ok(Message::Start { tx, count }),
-        (7, &[step, status @ 0..=MAX_STATUS]) if step <= READY_STEP => {
+        (7, &[step, status @ 0..=crate::sync::ACK_DUPLICATE]) if step <= READY_STEP => {
             Ok(Message::Progress { tx, step, status })
         }
         (8, &[index]) if index <= LIST_HEAD => Ok(Message::List { tx, index }),
@@ -280,6 +299,17 @@ pub fn decode(bytes: &[u8]) -> Result<Message, Error> {
             snapshot: u64::from_le_bytes(body[..8].try_into().map_err(|_| invalid)?),
             mask: u32::from_le_bytes(body[8..].try_into().map_err(|_| invalid)?),
         }),
+        (15, body) => {
+            let (snapshot, order) = body.split_at_checked(8).ok_or(invalid)?;
+            if !(2..=MAX_ENTRIES).contains(&order.len()) {
+                return Err(invalid);
+            }
+            Ok(Message::Reorder {
+                tx,
+                snapshot: u64::from_le_bytes(snapshot.try_into().map_err(|_| invalid)?),
+                order: Vec::from_slice(order).map_err(|_| invalid)?,
+            })
+        }
         _ => Err(invalid),
     }
 }
@@ -346,7 +376,7 @@ mod tests {
             })
         );
         assert!(decode(&progress(41, READY_STEP + 1, 0)).is_err());
-        assert!(decode(&progress(41, 0, MAX_STATUS + 1)).is_err());
+        assert!(decode(&progress(41, 0, crate::sync::ACK_DUPLICATE + 1)).is_err());
     }
 
     #[test]

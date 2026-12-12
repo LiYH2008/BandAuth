@@ -4,11 +4,16 @@ use core::{cell::RefCell, ffi::c_void, ptr::null_mut};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    brand,
     screen::{Screen, ScreenActions, ABOUT_GLOW, APP_MARK, DELETE_ICON, INFO_ICON, LARGE_APP_MARK},
 };
 
 const TICK_MS: u32 = 250;
+const DEMO_ICONS: [&str; 4] = ["GitHub", "Google", "Steam", "Binance.com"];
+const RAINYUN_ISSUER: &str = "雨云";
+
+pub(crate) fn has_demo_icon(issuer: &str) -> bool {
+    issuer == RAINYUN_ISSUER || DEMO_ICONS.contains(&issuer)
+}
 
 struct Preview {
     screen: Screen,
@@ -29,7 +34,19 @@ pub fn start(root: Obj) -> bool {
     if root.is_null() || PREVIEW.with(|preview| preview.borrow().is_some()) {
         return false;
     }
-    if !brand::for_each_devbox_logo(register_bitmap)
+    let icon_size = bandtotp_core::icons::HEADER.len() + bandtotp_core::icons::PIXELS;
+    let icons = include_bytes!("../assets/devbox-stratum.bin");
+    let demo_icons = DEMO_ICONS
+        .into_iter()
+        .zip(icons.chunks_exact(icon_size))
+        .chain([(
+            RAINYUN_ISSUER,
+            include_bytes!("../assets/brands/rainyun.bin").as_slice(),
+        )]);
+    if !demo_icons.into_iter().all(|(issuer, bitmap)| {
+        let path = bandtotp_core::icons::path(issuer);
+        register_bitmap(&path[..path.len() - 1], bitmap)
+    })
         || !register_bitmap(b"edge-11.bin", include_bytes!("../assets/edge-11.bin"))
         || !register_bitmap(
             b"edge-10pro.bin",
@@ -74,6 +91,7 @@ pub fn start(root: Obj) -> bool {
         root,
         ScreenActions {
             on_back,
+            on_detail_swipe,
             on_select,
             on_about,
             on_build_info,
@@ -99,7 +117,7 @@ pub fn start(root: Obj) -> bool {
     true
 }
 
-fn register_bitmap(name: &'static [u8], bitmap: &'static [u8]) -> bool {
+fn register_bitmap(name: &[u8], bitmap: &[u8]) -> bool {
     let data = unsafe { malloc(bitmap.len()).cast::<u8>() };
     if data.is_null() {
         return false;
@@ -188,6 +206,14 @@ extern "C" fn on_delete_drag(event: Obj) {
     });
 }
 
+extern "C" fn on_detail_swipe(event: Obj) {
+    PREVIEW.with(|preview| {
+        if let Some(preview) = preview.borrow_mut().as_mut() {
+            preview.screen.detail_swipe(event);
+        }
+    });
+}
+
 extern "C" fn on_back(_event: Obj) {
     PREVIEW.with(|preview| {
         if let Some(preview) = preview.borrow_mut().as_mut() {
@@ -221,7 +247,7 @@ fn demo_vault() -> Option<Vault> {
             6,
         ),
         (
-            "雨云",
+            RAINYUN_ISSUER,
             "demo@outlook.com",
             b"12345678901234567890123456789012".as_slice(),
             Algorithm::Sha256,
@@ -232,7 +258,7 @@ fn demo_vault() -> Option<Vault> {
             "demo@gmail.com",
             b"12345678901234567890123456789012".as_slice(),
             Algorithm::Sha256,
-            8,
+            6,
         ),
         (
             "Steam",
@@ -240,6 +266,13 @@ fn demo_vault() -> Option<Vault> {
             b"12345678901234567890".as_slice(),
             Algorithm::Steam,
             5,
+        ),
+        (
+            "Binance.com",
+            "demo@example.com",
+            b"12345678901234567890".as_slice(),
+            Algorithm::Sha1,
+            6,
         ),
     ] {
         vault

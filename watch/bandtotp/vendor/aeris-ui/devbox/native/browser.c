@@ -563,7 +563,6 @@ void lvx_object_set_local_style_u32(lv_obj_t *obj, uint32_t prop, uint32_t value
         case 29: lv_obj_set_style_bg_opa(obj, value, 0); break;
         case 32: lv_obj_set_style_bg_grad_dir(obj, value, 0); break;
         case 35: lv_obj_set_style_bg_grad_color(obj, lv_color_hex(value), 0); break;
-        case 44: lv_obj_set_style_radius(obj, value, 0); break;
         case 45: lv_obj_set_style_clip_corner(obj, value, 0); break;
         case 48: lv_obj_set_style_border_width(obj, value, 0); break;
         case 49: lv_obj_set_style_border_color(obj, lv_color_hex(value), 0); break;

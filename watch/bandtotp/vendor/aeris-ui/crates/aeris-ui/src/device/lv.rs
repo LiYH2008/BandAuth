@@ -29,7 +29,7 @@ pub const BG_OPA: u32 = 29;
 pub(super) const BG_GRAD_DIR: u32 = 32;
 pub(super) const BG_GRAD_COLOR: u32 = 35;
 pub(super) const IMAGE_OPA: u32 = 68;
-pub(super) const RADIUS: u32 = 44;
+pub(super) const RADIUS: u32 = 12;
 const BORDER_WIDTH: u32 = 48;
 const BORDER_OPA: u32 = 50;
 const IMAGE_RECOLOR: u32 = 69;
@@ -125,6 +125,21 @@ pub fn text_px(object: Obj, width: i32, height: i32, align: u32, font: Font, px:
         style(object, TRANSFORM_SCALE_X, scale as u32);
         style(object, TRANSFORM_SCALE_Y, scale as u32);
     }
+}
+
+pub fn linoval_code_px(object: Obj, width: i32, height: i32, px: i32, scale_x: i32) {
+    if object.is_null() {
+        return;
+    }
+    let line_height = super::linoval::apply_code(object, px);
+    let source_width = (width * 256 + scale_x - 1) / scale_x;
+    unsafe { lvx_object_set_size(object, source_width, height.max(line_height)) };
+    style(object, TRANSLATE_X, 0);
+    style(object, TRANSLATE_Y, 0);
+    style(object, TRANSFORM_PIVOT_X, 0);
+    style(object, TRANSFORM_PIVOT_Y, 0);
+    style(object, TRANSFORM_SCALE_X, scale_x as u32);
+    style(object, TRANSFORM_SCALE_Y, 256);
 }
 
 pub(super) fn text_translation_x(width: i32, align: u32, font: Font, px: i32) -> i32 {
@@ -232,8 +247,17 @@ pub(super) fn reload_value(_object: Obj, _value: i32) {
     }
 }
 
-pub unsafe fn background(parent: Obj, width: i32, height: i32, color: u32, radius: u32) -> Obj {
+unsafe fn layout_container(parent: Obj) -> Obj {
     let object = unsafe { lvx_object_create(parent) };
+    #[cfg(all(feature = "band-11", not(target_arch = "wasm32")))]
+    if !object.is_null() {
+        unsafe { lvx_object_remove_style_all(object) };
+    }
+    object
+}
+
+pub unsafe fn background(parent: Obj, width: i32, height: i32, color: u32, radius: u32) -> Obj {
+    let object = unsafe { layout_container(parent) };
     if object.is_null() {
         return object;
     }
@@ -473,7 +497,7 @@ pub unsafe fn pager(parent: Obj, width: i32, height: i32) -> Obj {
 }
 
 pub unsafe fn page(parent: Obj, x: i32, width: i32, height: i32) -> Obj {
-    let object = unsafe { lvx_object_create(parent) };
+    let object = unsafe { layout_container(parent) };
     if object.is_null() {
         return object;
     }
@@ -734,7 +758,7 @@ pub(super) unsafe fn capsule_face(
     } = area;
     let layout = CapsuleLayout::measure(width, height);
     let [left, center, right] = slices;
-    let object = unsafe { lvx_object_create(parent) };
+    let object = unsafe { layout_container(parent) };
     if object.is_null() {
         return object;
     }
@@ -801,17 +825,39 @@ unsafe fn nine_patch_slice(
             style(child, OPA, opacity);
         }
         if resized {
-            // LVGL may round the last transformed column inward. Cover an
-            // extra column when stretching and clip it to the assigned slice.
-            let width = rect.w + i32::from(rect.w > source_width);
-            style(child, TRANSFORM_PIVOT_X, 0);
-            style(child, TRANSFORM_PIVOT_Y, 0);
-            lvx_image_set_scale(
+            let bleed_x = i32::from(rect.w != source_width);
+            let bleed_y = i32::from(rect.h != source_height);
+            scale_image_from_top_left(
                 child,
-                (width * 256 + source_width - 1) / source_width,
-                (rect.h * 256 + source_height - 1) / source_height,
+                [source_width, source_height],
+                Rect::new(
+                    -bleed_x,
+                    -bleed_y,
+                    rect.w + 2 * bleed_x,
+                    rect.h + 2 * bleed_y,
+                ),
             );
         }
+    }
+}
+
+/// Scales a freshly created LVGL image with the default center pivot into `area`.
+///
+/// # Safety
+/// `image` must be a live LVGL image on the UI thread. Both source dimensions
+/// must be positive and match the image descriptor.
+pub unsafe fn scale_image_from_top_left(image: Obj, [width, height]: [i32; 2], area: Rect) {
+    let scale_x = (area.w * 256 + width - 1) / width;
+    let scale_y = (area.h * 256 + height - 1) / height;
+    let pivot_offset = |size: i32, scale: i32| (size / 2 * (scale - 256) + 255).div_euclid(256);
+    unsafe {
+        lvx_object_align(
+            image,
+            ALIGN_TOP_LEFT,
+            area.x + pivot_offset(width, scale_x),
+            area.y + pivot_offset(height, scale_y),
+        );
+        lvx_image_set_scale(image, scale_x, scale_y);
     }
 }
 

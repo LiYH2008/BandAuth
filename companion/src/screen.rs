@@ -1,10 +1,7 @@
-use crate::{AppState, Snapshot, Target, about, all_entries, ui};
+use crate::{AppState, Snapshot, Target, about, all_entries, order_changed, ui};
 use bandtotp_core::MAX_ENTRIES;
 use ui::{Element, ElementType as Kind};
 
-#[path = "../../watch/bandtotp/src/brand.rs"]
-#[allow(dead_code)]
-mod brand;
 
 include!(concat!(env!("OUT_DIR"), "/brand_icons.rs"));
 
@@ -20,6 +17,7 @@ pub struct View {
     list: Option<Snapshot>,
     selecting: bool,
     selection: u32,
+    order: Option<Vec<u8>>,
     draft: String,
     draft_epoch: u32,
     message: String,
@@ -36,6 +34,7 @@ impl From<&AppState> for View {
             list: state.snapshot.clone(),
             selecting: state.selecting,
             selection: state.selection,
+            order: state.order.clone(),
             draft: state.draft.clone(),
             draft_epoch: state.draft_epoch,
             message: state.message.clone(),
@@ -46,7 +45,7 @@ impl From<&AppState> for View {
 }
 
 pub fn render(view: View) -> Element {
-    column("bandtotp", 18)
+    column("bandauth", 18)
         .width_full()
         .max_width(780)
         .padding_bottom(20)
@@ -143,8 +142,12 @@ fn service_list(view: &View) -> Element {
         );
     }
     let mut toolbar = spread().child(title);
-    if count.is_some_and(|count| count > 0) {
-        toolbar = toolbar.child(action(
+    if count.is_some_and(|count| count > 0) && view.order.is_none() {
+        let mut actions = row();
+        if count.is_some_and(|count| count > 1) && !view.selecting {
+            actions = actions.child(action("排序", "reorder-start", "gray", "soft", view.busy));
+        }
+        toolbar = toolbar.child(actions.child(action(
             if view.selecting {
                 "取消多选"
             } else {
@@ -154,7 +157,7 @@ fn service_list(view: &View) -> Element {
             "gray",
             "soft",
             view.busy,
-        ));
+        )));
     }
     let mut section = column("list", 12).child(toolbar);
     let Some(list) = &view.list else {
@@ -166,6 +169,19 @@ fn service_list(view: &View) -> Element {
     };
     if list.labels.is_empty() {
         return section.child(empty("手环上还没有 TOTP"));
+    }
+    if let Some(order) = &view.order {
+        section = section.child(spread().child(text("用箭头调整顺序")).child(
+            row()
+                .child(action("取消", "reorder-cancel", "gray", "soft", view.busy))
+                .child(action(
+                    "保存排序",
+                    "reorder-save",
+                    "green",
+                    "solid",
+                    view.busy || !order_changed(order),
+                )),
+        ));
     }
     if view.selecting {
         let label = if view.selection == all_entries(list.labels.len()) {
@@ -191,10 +207,36 @@ fn service_list(view: &View) -> Element {
     }
     let mut grid = Element::new(Kind::Grid, None)
         .width_full()
-        .grid_template_columns("repeat(auto-fit,minmax(min(100%,168px),1fr))")
+        .grid_template_columns(if view.order.is_some() {
+            "minmax(0,1fr)"
+        } else {
+            "repeat(auto-fit,minmax(min(100%,168px),1fr))"
+        })
         .gap(8);
-    for (index, issuer) in list.labels.iter().enumerate() {
-        grid = grid.child(service_card(view, list.id, index, issuer));
+    for position in 0..list.labels.len() {
+        let index = view.order.as_ref().map_or(position, |order| usize::from(order[position]));
+        let mut card = service_card(view, list.id, index, &list.labels[index]);
+        if view.order.is_some() {
+            let snapshot = list.id;
+            card = card.child(
+                row()
+                    .child(action(
+                        "↑",
+                        &format!("reorder-up-{snapshot}-{index}"),
+                        "gray",
+                        "soft",
+                        view.busy || position == 0,
+                    ).prop("aria-label", "上移"))
+                    .child(action(
+                        "↓",
+                        &format!("reorder-down-{snapshot}-{index}"),
+                        "gray",
+                        "soft",
+                        view.busy || position + 1 == list.labels.len(),
+                    ).prop("aria-label", "下移")),
+            );
+        }
+        grid = grid.child(card);
     }
     section.child(
         Element::new(Kind::ScrollArea, None)
@@ -264,14 +306,9 @@ fn service_card(view: &View, snapshot: u64, index: usize, issuer: &str) -> Eleme
 }
 
 fn brand_icon(issuer: &str) -> Element {
-    let service = brand::lookup(issuer);
-    let logo = service
-        .logo_path
-        .and_then(|path| std::str::from_utf8(path).ok())
-        .and_then(|path| path.strip_suffix(".bin\0"))
-        .and_then(brand_icon_src);
-    let glyph = match logo {
-        Some(icon) => image(icon, SERVICE_ICON_SIZE),
+    let service = crate::icons::brand::lookup(issuer);
+    let glyph = match crate::icons::icon(issuer) {
+        Some(icon) => image(&crate::icons::data_url(icon), SERVICE_ICON_SIZE),
         None => {
             let name = if issuer.is_empty() {
                 service.mark
@@ -304,7 +341,7 @@ fn import_panel(view: &View) -> Element {
         .list
         .as_ref()
         .is_some_and(|list| list.labels.len() == MAX_ENTRIES);
-    let unavailable = view.busy || view.selecting || view.list.is_none() || full;
+    let unavailable = view.busy || view.selecting || view.order.is_some() || view.list.is_none();
     let input = Element::new(Kind::Textarea, None)
         .prop("key", &format!("draft-{}", view.draft_epoch))
         .prop("aria-label", "TOTP 链接或备份文本")

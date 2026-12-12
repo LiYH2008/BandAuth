@@ -5,10 +5,9 @@ use aeris_ui::{
 };
 
 use super::{
-    lv, lvx_image_set_scale, lvx_object_clear_flag, mount_list, mount_surface, page_indicator,
-    set_label, Callback, Color, DisplayProfile, Font, FooterLayout, HeaderBar, HeaderOptions,
-    HeaderStyle, Obj, Rect, Viewport, ABOUT_GLOW, APP_MARK, LARGE_APP_MARK, NULL, ROW_GAP,
-    TEXT_ALIGN,
+    lv, lvx_object_clear_flag, mount_list, mount_surface, page_indicator, set_label, Callback, Color,
+    DisplayProfile, Font, FooterLayout, HeaderBar, HeaderOptions, HeaderStyle, Obj, Rect, Viewport,
+    ABOUT_GLOW, APP_MARK, LARGE_APP_MARK, NULL, ROW_GAP, TEXT_ALIGN,
 };
 
 const APP_NAME: &str = "BandAuth";
@@ -18,6 +17,7 @@ const ONE_LINE: i32 = 104;
 const TWO_LINES: i32 = 140;
 const MARK_SIZE: i32 = 54;
 const LARGE_MARK_SIZE: i32 = 92;
+const ABOUT_LEFT_NUDGE: i32 = 6;
 const GLOW_WIDTH: i32 = 128;
 const GLOW_HEIGHT: i32 = 96;
 const TRANSFORM_ROTATION: u32 = 110;
@@ -33,7 +33,7 @@ pub(super) fn mount_about(
     on_build_info: Callback,
 ) -> Option<(Obj, Obj)> {
     let (surface, area) = mount_frame(root, viewport, "关于", on_back, true)?;
-    let compact = viewport == DisplayProfile::BAND_11.viewport;
+    let compact = super::is_band11(viewport);
     let credit_height = if compact { 82 } else { ONE_LINE };
     let (content, area, credits_top) = if compact {
         let area = Rect::new(
@@ -42,7 +42,8 @@ pub(super) fn mount_about(
             area.w,
             area.h + SCROLL_TOP_OVERLAP + ROW_GAP,
         );
-        let scroll = mount_list(surface, area, SCROLL_TOP_OVERLAP, SCROLL_FADE_HEIGHT as u32);
+        let clip = Rect::new(area.x, area.y + 2, area.w, area.h - 4);
+        let scroll = mount_list(surface, clip, SCROLL_TOP_OVERLAP - 2, (SCROLL_FADE_HEIGHT - 2) as u32);
         if scroll.is_null() {
             return None;
         }
@@ -55,15 +56,22 @@ pub(super) fn mount_about(
         mount_identity(surface, area)?;
         (surface, area, area.y + 80)
     };
+    let credits_x = area.x + ABOUT_LEFT_NUDGE;
+    let credits_width = area.w - ABOUT_LEFT_NUDGE;
     text(
         content,
-        Rect::new(area.x, credits_top, area.w, credit_height),
+        Rect::new(credits_x, credits_top, credits_width, credit_height),
         "开发者",
         "其核",
     )?;
     text(
         content,
-        Rect::new(area.x, credits_top + credit_height, area.w, credit_height),
+        Rect::new(
+            credits_x,
+            credits_top + credit_height,
+            credits_width,
+            credit_height,
+        ),
         "特别感谢",
         "安龙",
     )?;
@@ -111,7 +119,7 @@ fn mount_scroll_fades(parent: Obj, area: Rect) -> Option<()> {
 }
 
 fn mount_identity(parent: Obj, area: Rect) -> Option<()> {
-    let icon_x = area.x + 18;
+    let icon_x = area.x + 18 + ABOUT_LEFT_NUDGE;
     let icon_y = area.y + 18;
     mount_mark(parent, APP_MARK, icon_x, icon_y)?;
     let text_x = icon_x + MARK_SIZE + 14;
@@ -148,13 +156,11 @@ pub(super) fn mount_glow(parent: Obj, viewport: Viewport, index: i32) -> Option<
     }
     let bounds = viewport.bounds();
     let height = bounds.h * 78 / 100;
-    lv::style(image, lv::TRANSFORM_PIVOT_X, 0);
-    lv::style(image, lv::TRANSFORM_PIVOT_Y, 0);
     unsafe {
-        lvx_image_set_scale(
+        lv::scale_image_from_top_left(
             image,
-            ((bounds.w + 1) * 256 + GLOW_WIDTH - 1) / GLOW_WIDTH,
-            (height * 256 + GLOW_HEIGHT - 1) / GLOW_HEIGHT,
+            [GLOW_WIDTH, GLOW_HEIGHT],
+            Rect::new(0, 0, bounds.w + 1, height),
         );
         lvx_object_clear_flag(image, lv::CLICKABLE | lv::SCROLLABLE);
         super::lvx_object_move_to_index(image, index);
@@ -169,7 +175,7 @@ fn mount_about_header(parent: Obj, viewport: Viewport, on_back: Callback) -> Opt
     let bounds = viewport.bounds();
     let safe = viewport.content();
     let time = page::clock_bytes();
-    let band11 = viewport == DisplayProfile::BAND_11.viewport;
+    let band11 = super::is_band11(viewport);
     let height = if band11 {
         BAND_11_HEADER_HEIGHT
     } else {
@@ -273,7 +279,7 @@ fn mount_identity_text(parent: Obj, name: Rect, version: Rect, align: u32) -> Op
 
 pub(super) fn mount_build_info(root: Obj, viewport: Viewport, on_back: Callback) -> Option<Obj> {
     let (surface, area) = mount_frame(root, viewport, BUILD_INFO, on_back, false)?;
-    let padding = if viewport == DisplayProfile::REDMI_WATCH.viewport {
+    let padding = if super::is_redmi(viewport) {
         FooterLayout::new(viewport).content_inset
     } else {
         ROW_GAP
@@ -308,7 +314,7 @@ fn mount_frame(
     about: bool,
 ) -> Option<(Obj, Rect)> {
     let surface = mount_surface(root, viewport)?;
-    let band11 = viewport == DisplayProfile::BAND_11.viewport;
+    let band11 = super::is_band11(viewport);
     let header_height = if about {
         mount_about_header(surface, viewport, on_back)?
     } else {
@@ -333,7 +339,7 @@ fn mount_frame(
         bottom -= super::band11::list_footer_inset(viewport)? as i32;
     }
     unsafe {
-        if band11 || (title == BUILD_INFO && viewport == DisplayProfile::REDMI_WATCH.viewport) {
+        if band11 || (title == BUILD_INFO && super::is_redmi(viewport)) {
             page_indicator::footer_background_in(surface, viewport);
         }
         if band11 {

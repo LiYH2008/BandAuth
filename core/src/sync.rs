@@ -1,4 +1,4 @@
-use crate::{ClockAnchor, MAX_ENTRIES, Vault, wire};
+use crate::{ClockAnchor, Entry, MAX_ENTRIES, Vault, wire};
 use heapless::Deque;
 
 pub const ACK_OK: u8 = 0;
@@ -7,6 +7,7 @@ pub const ACK_INVALID: u8 = 2;
 pub const ACK_STORAGE_FAILED: u8 = 3;
 pub const ACK_STALE: u8 = 4;
 pub const ACK_FULL: u8 = 5;
+pub const ACK_DUPLICATE: u8 = 6;
 
 pub const TRANSACTION_TIMEOUT_MS: u64 = 60_000;
 
@@ -17,6 +18,45 @@ struct Transaction {
     reliable: bool,
     snapshot: Option<u64>,
     base: usize,
+    received: heapless::Vec<(u8, bool), MAX_ENTRIES>,
+}
+
+fn same_totp(left: &Entry, right: &Entry) -> bool {
+    left.algorithm == right.algorithm
+        && left.digits == right.digits
+        && left.period == right.period
+        && left.secret == right.secret
+}
+
+impl Transaction {
+    fn stage(&mut self, staged: &mut Vault, index: u8, entry: Entry) -> u8 {
+        let index = usize::from(index);
+        if let Some(&(position, duplicate)) = self.received.get(index) {
+            let previous = &staged[usize::from(position)];
+            return if duplicate && same_totp(previous, &entry) {
+                ACK_DUPLICATE
+            } else if !duplicate && previous == &entry {
+                ACK_OK
+            } else {
+                ACK_INVALID
+            };
+        }
+        if index != self.received.len() || index >= self.expected {
+            return ACK_INVALID;
+        }
+        if self.snapshot.is_some()
+            && let Some(position) = staged.iter().position(|existing| same_totp(existing, &entry))
+        {
+            self.received.push((position as u8, true)).unwrap();
+            return ACK_DUPLICATE;
+        }
+        let position = staged.len() as u8;
+        if staged.push(entry).is_err() {
+            return ACK_FULL;
+        }
+        self.received.push((position, false)).unwrap();
+        ACK_OK
+    }
 }
 
 struct Receipt {
@@ -31,6 +71,7 @@ enum ReplyKind {
     Commit,
     Clock,
     Delete,
+    Reorder,
 }
 
 fn expired(activity_ms: u64, monotonic_ms: u64) -> bool {
@@ -72,6 +113,14 @@ impl SyncReceiver {
         self.revision
     }
 
+    pub fn listed_issuer(&self, tx: u32, index: u8) -> Option<&str> {
+        let (token, revision) = self.snapshot?;
+        if !self.readable || token as u32 != tx || revision != self.revision {
+            return None;
+        }
+        Some(self.vault().get(usize::from(index))?.issuer.as_str())
+    }
+
     pub fn remove_entry(&mut self, index: usize, persist: impl FnOnce(&Vault) -> bool) -> bool {
         index < self.vault().len() && self.remove_mask(1 << index, persist)
     }
@@ -91,6 +140,36 @@ impl SyncReceiver {
         }
         self.publish();
         true
+    }
+
+    fn reorder(&mut self, order: &[u8], persist: impl FnOnce(&Vault) -> bool) -> u8 {
+        let count = self.vault().len();
+        let mut seen = 0u32;
+        if order.len() != count
+            || order.iter().any(|&index| {
+                if usize::from(index) >= count || seen & (1 << index) != 0 {
+                    return true;
+                }
+                seen |= 1 << index;
+                false
+            })
+        {
+            return ACK_INVALID;
+        }
+        self.cancel();
+        let (current, staged) = self.vault_pair();
+        for &index in order {
+            if staged.push(current[usize::from(index)].clone()).is_err() {
+                staged.clear();
+                return ACK_INVALID;
+            }
+        }
+        if !persist(staged) {
+            staged.clear();
+            return ACK_STORAGE_FAILED;
+        }
+        self.publish();
+        ACK_OK
     }
 
     pub fn unix_ms(&self, monotonic_ms: u64) -> Option<u64> {
@@ -178,21 +257,17 @@ impl SyncReceiver {
                     .filter(|current| current.id == tx)?;
                 let reliable = transaction.reliable;
                 let staged = &mut self.slots[1 - self.active];
-                let position = transaction.base + usize::from(index);
-                if staged.get(position) != Some(&entry)
-                    && (position != staged.len()
-                        || position >= transaction.expected
-                        || staged.push(entry).is_err())
-                {
+                let status = transaction.stage(staged, index, entry);
+                if !matches!(status, ACK_OK | ACK_DUPLICATE) {
                     self.cancel();
                     return Some(if reliable {
-                        wire::progress(tx, index, ACK_INVALID)
+                        wire::progress(tx, index, status)
                     } else {
-                        wire::ack(tx, ACK_INVALID)
+                        wire::ack(tx, status)
                     });
                 }
                 transaction.activity_ms = monotonic_ms;
-                reliable.then(|| wire::progress(tx, index, ACK_OK))
+                reliable.then(|| wire::progress(tx, index, status))
             }
             wire::Message::Commit { tx, unix_ms } => {
                 let transaction = self.transaction.as_ref().filter(|current| current.id == tx);
@@ -208,8 +283,11 @@ impl SyncReceiver {
                 let anchor = ClockAnchor::new(unix_ms, monotonic_ms);
                 let staged = &self.slots[1 - self.active];
                 let status = match anchor {
-                    Ok(anchor) if staged.len() == transaction.expected => {
-                        if persist(staged) {
+                    Ok(anchor) if transaction.received.len() == transaction.expected => {
+                        if transaction.snapshot.is_some() && staged.len() == transaction.base {
+                            self.anchor = Some(anchor);
+                            ACK_OK
+                        } else if persist(staged) {
                             self.publish();
                             self.anchor = Some(anchor);
                             ACK_OK
@@ -252,6 +330,17 @@ impl SyncReceiver {
                     status => status,
                 };
                 self.remember(ReplyKind::Delete, tx, status, monotonic_ms);
+                Some(wire::ack(tx, status))
+            }
+            wire::Message::Reorder { tx, snapshot, order } => {
+                if let Some(reply) = self.replay(ReplyKind::Reorder, tx, monotonic_ms) {
+                    return Some(reply);
+                }
+                let status = match self.check_snapshot(snapshot) {
+                    ACK_OK => self.reorder(&order, persist),
+                    status => status,
+                };
+                self.remember(ReplyKind::Reorder, tx, status, monotonic_ms);
                 Some(wire::ack(tx, status))
             }
             wire::Message::Ack { .. }
@@ -301,12 +390,8 @@ impl SyncReceiver {
         if status != ACK_OK {
             return status;
         }
-        let expected = self.vault().len() + usize::from(count);
-        if expected > MAX_ENTRIES {
-            return ACK_FULL;
-        }
         if let Some(active) = self.transaction.as_mut().filter(|active| active.id == tx) {
-            if active.snapshot != Some(snapshot) || active.expected != expected {
+            if active.snapshot != Some(snapshot) || active.expected != usize::from(count) {
                 return ACK_INVALID;
             }
             active.activity_ms = now;
@@ -370,11 +455,12 @@ impl SyncReceiver {
         };
         self.transaction = Some(Transaction {
             id: tx,
-            expected: base + usize::from(count),
+            expected: usize::from(count),
             activity_ms: monotonic_ms,
             reliable,
             snapshot,
             base,
+            received: heapless::Vec::new(),
         });
     }
 
@@ -705,6 +791,32 @@ mod tests {
     }
 
     #[test]
+    fn reorder_validates_snapshot_and_only_publishes_persisted_permutations() {
+        let original = entry(Algorithm::Sha1, b"first fixture", 6);
+        let other = entry(Algorithm::Sha1, b"second fixture", 6);
+        let mut receiver = SyncReceiver::new();
+        assert!(receiver.load(|vault| {
+            vault.push(original.clone()).is_ok() && vault.push(other.clone()).is_ok()
+        }));
+        let snapshot = read_head(&mut receiver, 1, 1, 2);
+        assert_eq!(
+            receiver.receive(&wire::reorder(2, snapshot, &[1, 1]), 2, no_write),
+            Some(wire::ack(2, ACK_INVALID))
+        );
+        assert_eq!(
+            receiver.receive(&wire::reorder(3, snapshot, &[1, 0]), 3, |_| false),
+            Some(wire::ack(3, ACK_STORAGE_FAILED))
+        );
+        assert_eq!(receiver.vault().as_slice(), &[original.clone(), other.clone()]);
+        let reordered = [other, original];
+        let frame = wire::reorder(4, snapshot, &[1, 0]);
+        assert_eq!(receiver.receive(&frame, 4, |vault| vault.as_slice() == reordered), Some(wire::ack(4, ACK_OK)));
+        assert_eq!(receiver.receive(&frame, 5, no_write), Some(wire::ack(4, ACK_OK)));
+        assert_eq!(receiver.receive(&wire::reorder(5, snapshot, &[0, 1]), 6, no_write), Some(wire::ack(5, ACK_STALE)));
+        assert_eq!(receiver.vault().as_slice(), &reordered);
+    }
+
+    #[test]
     fn batch_deletion_is_atomic_and_replays_final_receipt() {
         let mut receiver = SyncReceiver::new();
         let original = entry(Algorithm::Sha1, b"fixture", 6);
@@ -714,7 +826,12 @@ mod tests {
         let token = read_head(&mut receiver, 1, 1, MAX_ENTRIES as u8);
         assert_eq!(
             receiver.receive(&wire::append(2, token, 1), 2, no_write),
-            Some(wire::progress(2, wire::READY_STEP, ACK_FULL))
+            Some(wire::progress(2, wire::READY_STEP, ACK_OK))
+        );
+        let unique = entry(Algorithm::Sha1, b"unique fixture", 6);
+        assert_eq!(
+            receiver.receive(&wire::put(2, 0, &unique).unwrap(), 2, no_write),
+            Some(wire::progress(2, 0, ACK_FULL))
         );
         let mask = (1u32 << 31) | 1;
         assert_eq!(
@@ -733,6 +850,32 @@ mod tests {
         );
         assert_eq!(receiver.vault().len(), MAX_ENTRIES - 2);
         assert_eq!(receiver.revision(), 2);
+    }
+
+    #[test]
+    fn duplicate_import_on_a_full_band_replays_without_writing() {
+        let mut receiver = SyncReceiver::new();
+        let original = entry(Algorithm::Sha1, b"fixture", 6);
+        assert!(
+            receiver.load(|vault| (0..MAX_ENTRIES).all(|_| vault.push(original.clone()).is_ok()))
+        );
+        let token = read_head(&mut receiver, 1, 1, MAX_ENTRIES as u8);
+        assert_eq!(
+            receiver.receive(&wire::append(2, token, 1), 2, no_write),
+            Some(wire::progress(2, wire::READY_STEP, ACK_OK))
+        );
+        let frame = wire::put(2, 0, &original).unwrap();
+        for now in [3, 4] {
+            assert_eq!(
+                receiver.receive(&frame, now, no_write),
+                Some(wire::progress(2, 0, ACK_DUPLICATE))
+            );
+        }
+        assert_eq!(
+            receiver.receive(&wire::commit(2, NOW), 5, no_write),
+            Some(wire::ack(2, ACK_OK))
+        );
+        assert_eq!(receiver.revision(), 1);
     }
 
     #[test]

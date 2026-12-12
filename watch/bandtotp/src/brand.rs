@@ -3,8 +3,6 @@ pub(crate) struct Brand {
     pub(crate) mark: &'static str,
     pub(crate) color: u32,
     pub(crate) logo_path: Option<&'static [u8]>,
-    #[cfg(any(test, target_arch = "wasm32"))]
-    pub(crate) logo_bytes: Option<&'static [u8]>,
 }
 
 struct Entry {
@@ -20,8 +18,6 @@ macro_rules! brand {
                 mark: $mark,
                 color: $color,
                 logo_path: Some(concat!($icon, ".bin\0").as_bytes()),
-                #[cfg(any(test, target_arch = "wasm32"))]
-                logo_bytes: Some(include_bytes!(concat!("../assets/brands/", $icon, ".bin"))),
             },
             names: &[$($name),*],
             domains: &[$($domain),*],
@@ -43,8 +39,6 @@ const DEFAULT: Brand = Brand {
     mark: "2F",
     color: 0xA3ADB7,
     logo_path: None,
-    #[cfg(any(test, target_arch = "wasm32"))]
-    logo_bytes: None,
 };
 
 static BRANDS: &[Entry] = &[
@@ -574,31 +568,7 @@ pub(crate) fn lookup(issuer: &str) -> Brand {
         .map_or(DEFAULT, |(brand, _)| brand)
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn for_each_devbox_logo(
-    mut visit: impl FnMut(&'static [u8], &'static [u8]) -> bool,
-) -> bool {
-    for (index, entry) in BRANDS.iter().enumerate() {
-        let (Some(path), Some(bitmap)) = (entry.brand.logo_path, entry.brand.logo_bytes) else {
-            continue;
-        };
-        if BRANDS[..index]
-            .iter()
-            .any(|previous| previous.brand.logo_path == Some(path))
-        {
-            continue;
-        }
-        let Some(name) = path.strip_suffix(b"\0") else {
-            return false;
-        };
-        if !visit(name, bitmap) {
-            return false;
-        }
-    }
-    true
-}
-
-fn issuer_host(issuer: &str) -> Option<&str> {
+pub(crate) fn issuer_host(issuer: &str) -> Option<&str> {
     let authority = match issuer.split_once("://") {
         Some((scheme, authority))
             if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") =>
@@ -689,26 +659,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bundled_logos_are_nonempty_lvgl_bitmaps() {
-        let mut count = 0;
-        for brand in BRANDS.iter().map(|entry| entry.brand) {
-            if let (Some(path), Some(bitmap)) = (brand.logo_path, brand.logo_bytes) {
-                assert!(!path.contains(&b'/') && path.ends_with(b".bin\0"));
-                assert_eq!(
-                    &bitmap[..12],
-                    &[0x19, 0x10, 0, 0, 52, 0, 52, 0, 208, 0, 0, 0]
-                );
-                assert_eq!(bitmap.len(), 12 + 52 * 52 * 4);
-                let (pixels, _) = bitmap[12..].as_chunks::<4>();
-                assert!(pixels.iter().any(|pixel| pixel[3] == 255));
-                if path == b"rainyun.bin\0" {
-                    assert!(pixels.iter().any(|pixel| pixel[3] == 0));
-                }
-                assert!(pixels.iter().all(|pixel| pixel[..3] == [255; 3]));
-                count += 1;
-            }
-        }
-        assert!(count >= 70);
-    }
 }

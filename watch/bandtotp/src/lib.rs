@@ -3,6 +3,8 @@
 
 #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 mod band;
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+mod icons;
 #[cfg(any(test, all(feature = "device", not(target_arch = "wasm32"))))]
 mod services;
 #[cfg(all(feature = "device", not(target_arch = "wasm32")))]

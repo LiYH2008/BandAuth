@@ -62,14 +62,48 @@ fn import(bytes: &[u8]) -> Result<ImportedEntries, FormatError> {
     if bytes.first() == Some(&0x0a) && !is_uri && !text.starts_with(['{', '#']) {
         return convert_import(try_binary()?);
     }
-    let file = if is_uri && text.contains('\\') {
-        let normalized = text.replace('\\', "\n");
-        keyroost_import::parse_list_wide(&normalized)
+    let normalized;
+    let text = if is_uri && text.contains('\\') {
+        normalized = text.replace('\\', "\n");
+        &normalized
     } else {
-        keyroost_import::parse_any_wide(text)
+        text
+    };
+    let mut file = keyroost_import::parse_any_wide(text).map_err(map_bulk_error)?;
+    if file.format == keyroost_import::Format::OtpauthList {
+        let lines: Vec<_> = text.lines().collect();
+        for item in &mut file.items {
+            if let Some(entry) = explicit_steam_uri(lines[item.index].trim()) {
+                item.entry = entry;
+            }
+        }
     }
-    .map_err(map_bulk_error)?;
     convert_import(file)
+}
+
+fn explicit_steam_uri(uri: &str) -> Option<Result<ImportEntry, Unusable>> {
+    let (label, query) = uri.split_once('?')?;
+    let (label, steam_scheme) = if let Some(label) = label.strip_prefix("otpauth://steam/") {
+        (label, true)
+    } else {
+        (label.strip_prefix("otpauth://totp/")?, false)
+    };
+    let steam_marker = |pair: &str| {
+        pair.split_once('=').is_some_and(|(key, value)| {
+            matches!(key, "algorithm" | "encoder") && value.eq_ignore_ascii_case("steam")
+        })
+    };
+    if !steam_scheme && !query.split('&').any(steam_marker) {
+        return None;
+    }
+    let query = query
+        .split('&')
+        .filter(|pair| !steam_marker(pair))
+        .collect::<Vec<_>>()
+        .join("&");
+    Some(keyroost_import::otpauth::parse_entry(&format!(
+        "otpauth://totp/{label}?{query}&issuer=Steam&digits=5&algorithm=SHA1&period=30"
+    )))
 }
 
 fn convert_import(file: ImportFile) -> Result<ImportedEntries, FormatError> {
@@ -114,7 +148,15 @@ fn convert_entry(imported: ImportEntry, index: usize) -> Result<Entry, FormatErr
             )));
         }
     };
+    let steam = imported.hash == keyroost_import::HashAlg::Sha1
+        && period == 30
+        && matches!(imported.digits, 5 | 6)
+        && imported
+            .issuer
+            .as_deref()
+            .is_some_and(|issuer| issuer.eq_ignore_ascii_case("steam"));
     let algorithm = match imported.hash {
+        keyroost_import::HashAlg::Sha1 if steam => Algorithm::Steam,
         keyroost_import::HashAlg::Sha1 => Algorithm::Sha1,
         keyroost_import::HashAlg::Sha256 => Algorithm::Sha256,
         keyroost_import::HashAlg::Sha512 => Algorithm::Sha512,
@@ -138,7 +180,7 @@ fn convert_entry(imported: ImportEntry, index: usize) -> Result<Entry, FormatErr
             .try_into()
             .map_err(|_| FormatError(format!("第 {} 个条目的密钥超过设备限制。", index + 1)))?,
         algorithm,
-        digits: imported.digits,
+        digits: if steam { 5 } else { imported.digits },
         period: u16::try_from(period)
             .map_err(|_| FormatError(format!("第 {} 个条目的周期超过设备限制。", index + 1)))?,
     };
@@ -439,6 +481,22 @@ mod tests {
         assert_eq!(entries[1].account, "demo@example.com");
         assert_eq!(entries[1].algorithm, Algorithm::Sha1);
         assert_eq!((entries[1].digits, entries[1].period), (6, 30));
+        assert_eq!(entries[2].algorithm, Algorithm::Steam);
+        assert_eq!((entries[2].digits, entries[2].period), (5, 30));
         assert!(auto_import(format!("{text}\notpauth://totp/Broken").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn imports_explicit_steam_links_as_steam_guard_codes() {
+        let secret = BASE32_NOPAD.encode(b"12345678901234567890");
+        for uri in [
+            format!("otpauth://steam/alice?secret={secret}"),
+            format!("otpauth://totp/alice?encoder=steam&secret={secret}"),
+            format!("otpauth://totp/alice?secret={secret}&algorithm=STEAM&digits=5"),
+        ] {
+            let entry = one_entry_import(import(uri.as_bytes()).unwrap());
+            assert_eq!(entry.account, "alice");
+            assert_eq!(entry.code(30).unwrap().as_str(), "PV9M4");
+        }
     }
 }

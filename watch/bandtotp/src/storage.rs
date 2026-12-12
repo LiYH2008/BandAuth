@@ -78,7 +78,7 @@ fn read_exact(file: &mut File, mut output: &mut [u8]) -> Result<(), i32> {
     Ok(())
 }
 
-fn write_all(file: &mut File, mut input: &[u8]) -> Result<(), i32> {
+pub(crate) fn write_all(file: &mut File, mut input: &[u8]) -> Result<(), i32> {
     while !input.is_empty() {
         let count = file.write(input)?;
         if count == 0 || count > input.len() {

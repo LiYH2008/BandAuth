@@ -33,23 +33,32 @@ use canopus_target_private::{
     lvx_object_clear_flag, lvx_object_delete, lvx_object_move_to_index, lvx_object_scroll_to_y,
     lvx_object_set_size, lvx_set_hidden,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use canopus_target_private::lvx_object_scroll_y;
 
 use crate::brand;
 
 const ROW_HEIGHT: i32 = 106;
-const COMPACT_ROW_HEIGHT: i32 = 104;
+const COMPACT_ROW_HEIGHT: i32 = 92;
 const ROW_GAP: i32 = 8;
-const ROW_INSET: i32 = 16;
+const PRO_HEADER_GAP: i32 = 4;
+const ROW_LOGO_INSET: i32 = 28;
+const ROW_TITLE_END_INSET: i32 = 16;
+const ROW_LOGO_GAP: i32 = 16;
+const ROW_DISCLOSURE_SIZE: i32 = 40;
+const ROW_DISCLOSURE_INSET: i32 = 24;
+const ROW_DISCLOSURE_GAP: i32 = 12;
 const COMPACT_ICON_SIZE: i32 = 40;
 const COMPACT_ROW_INSET: i32 = 12;
+const COMPACT_LONG_CODE_SCALE: i32 = 208;
 const DETAIL_RING_SIZE: i32 = 324;
 const PRO_CODE_WIDTH: i32 = 272;
 const PRO_CODE_HEIGHT: i32 = 58;
 const PRO_CODE_SIZE: i32 = 49;
-const ROW_CODE_END_INSET: i32 = 10;
 const ROW_BACKGROUND: u32 = 0x242424;
 const ROW_TITLE: u32 = 0xB8B8B8;
 const ROW_CODE: u32 = 0xFFFFFF;
+const LIST_SIDE_GAP: i32 = 1;
 const LIST_BOTTOM_PADDING: u32 = 18;
 const LOGO_SIZE: i32 = 52;
 const REDMI_HEADER_HEIGHT: i32 = 108;
@@ -59,18 +68,32 @@ const PAD_BOTTOM: u32 = 17;
 const BG_COLOR: u32 = 28;
 const TEXT_ALIGN: u32 = 94;
 const NO_CODE: &str = "—";
+const EMPTY_ROW_CODE: &str = "–";
 const NULL: Obj = core::ptr::null_mut();
 type Callback = extern "C" fn(Obj);
 
 pub(crate) const INFO_ICON: &[u8] = b"info.bin\0";
 pub(crate) const DELETE_ICON: &[u8] = b"trash-2.bin\0";
 pub(crate) const APP_MARK: &[u8] = b"bandtotp-mark.bin\0";
+#[cfg(target_arch = "wasm32")]
 pub(crate) const LARGE_APP_MARK: &[u8] = b"bandtotp-mark-large.bin\0";
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const LARGE_APP_MARK: &[u8] = crate::band::LAUNCHER_ICON_PATH.to_bytes_with_nul();
 pub(crate) const ABOUT_GLOW: &[u8] = b"about-glow.bin\0";
+
+fn is_band11(viewport: Viewport) -> bool {
+    cfg!(feature = "target-xiaomi-band-11-4-100-179")
+        || (cfg!(target_arch = "wasm32") && viewport == DisplayProfile::BAND_11.viewport)
+}
+
+fn is_redmi(viewport: Viewport) -> bool {
+    cfg!(target_arch = "wasm32") && viewport == DisplayProfile::REDMI_WATCH.viewport
+}
 
 #[derive(Clone, Copy)]
 pub struct ScreenActions {
     pub on_back: Callback,
+    pub on_detail_swipe: Callback,
     pub on_select: Callback,
     pub on_about: Callback,
     pub on_build_info: Callback,
@@ -105,10 +128,15 @@ impl RowCode {
             return;
         }
         let code = now.and_then(|second| entry.code(second).ok());
-        set_label(
-            self.label,
-            code.as_ref().map_or(NO_CODE, |code| code.as_str()),
-        );
+        let grouped = code
+            .as_ref()
+            .filter(|_| entry.algorithm != Algorithm::Steam)
+            .map(|code| group_row_code(code.as_str()));
+        let display = grouped
+            .as_deref()
+            .or_else(|| code.as_deref())
+            .unwrap_or(EMPTY_ROW_CODE);
+        set_label(self.label, display);
         self.counter = counter;
     }
 }
@@ -131,17 +159,21 @@ pub struct Screen {
     list_inset: i32,
     list_bottom_padding: u32,
     row_height: i32,
-    band11: bool,
     row_codes: [RowCode; MAX_ENTRIES],
     notice: Obj,
     pro_code_size: Option<i32>,
     delete_failed: bool,
     progress: Option<edge::Progress>,
     revision: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    icon_context: *const canopus_abi::CanopusContext,
+    #[cfg(not(target_arch = "wasm32"))]
+    icons_changed: bool,
     detail_index: Option<usize>,
     view: View,
     actions: ScreenActions,
     detail_second: Option<u64>,
+    swipe_start: Option<[i32; 2]>,
 }
 
 struct DetailLabels {
@@ -177,9 +209,14 @@ impl Screen {
         let safe = viewport.content();
         let main = mount_surface(root, viewport)?;
         let home = mount_surface(main, viewport)?;
-        let band11 = viewport == DisplayProfile::BAND_11.viewport;
+        let band11 = is_band11(viewport);
         let navigation = NavigationLayout::new(viewport);
-        let list_area = viewport.vertical_content();
+        let list_area = if is_redmi(viewport) {
+            viewport.vertical_content()
+        } else {
+            let bounds = viewport.bounds();
+            Rect::new(0, 0, bounds.w, bounds.h)
+        };
         let safe_bottom_inset = (list_area.bottom() - safe.bottom()) as u32;
         let list_bottom_padding = safe_bottom_inset + LIST_BOTTOM_PADDING;
         let header_bottom = if band11 {
@@ -187,8 +224,17 @@ impl Screen {
         } else {
             navigation.bottom
         };
-        let list_inset = header_bottom + ROW_GAP;
+        let list_inset = header_bottom
+            + if viewport == Viewport::BAND_10_PRO {
+                PRO_HEADER_GAP
+            } else {
+                ROW_GAP
+            };
         let overlay = unsafe { dialog::layers_for_viewport(root, viewport) }?;
+        if band11 {
+            lv::style(overlay.content, BG_COLOR, 0);
+            lv::style(overlay.content, lv::BG_OPA, 255);
+        }
         let notice = unsafe {
             lv::label(
                 home,
@@ -206,7 +252,7 @@ impl Screen {
         }
         let mut shared_header = None;
         if !band11 {
-            if viewport == DisplayProfile::REDMI_WATCH.viewport {
+            if is_redmi(viewport) {
                 mount_redmi_navigation(home, viewport, actions.on_about)?;
             } else {
                 let header = mount_navigation(root, navigation, actions)?;
@@ -235,22 +281,26 @@ impl Screen {
             list_bottom_padding,
             row_height: if band11 {
                 COMPACT_ROW_HEIGHT
-            } else if viewport == DisplayProfile::REDMI_WATCH.viewport {
+            } else if is_redmi(viewport) {
                 REDMI_CARD_MIN_HEIGHT
             } else {
                 ROW_HEIGHT
             },
-            band11,
             row_codes: [RowCode::EMPTY; MAX_ENTRIES],
             notice,
             pro_code_size: (viewport == Viewport::BAND_10_PRO).then_some(PRO_CODE_SIZE),
             delete_failed: false,
             progress,
             revision: u32::MAX,
+            #[cfg(not(target_arch = "wasm32"))]
+            icon_context: core::ptr::null(),
+            #[cfg(not(target_arch = "wasm32"))]
+            icons_changed: false,
             detail_index: None,
             view: View::List,
             actions,
             detail_second: None,
+            swipe_start: None,
         };
         screen.show_current_page();
         Some(screen)
@@ -418,7 +468,11 @@ impl Screen {
         unix_ms: Option<u64>,
         storage_error: bool,
     ) {
-        if self.revision != revision {
+        #[cfg(not(target_arch = "wasm32"))]
+        let icons_changed = self.icons_changed;
+        #[cfg(target_arch = "wasm32")]
+        let icons_changed = false;
+        if self.revision != revision || icons_changed {
             let _ = self.show_list();
             if !self.rebuild(vault, revision) {
                 set_label(self.notice, "无法显示卡片，正在重试");
@@ -436,7 +490,7 @@ impl Screen {
         set_label(self.notice, message);
         unsafe { lvx_set_hidden(self.notice, u32::from(!vault.is_empty() && !storage_error)) };
         if self.view == View::List {
-            if !self.about_button_ready {
+            if is_band11(device::display_profile().viewport) && !self.about_button_ready {
                 let row_pitch = self.row_height + ROW_GAP;
                 self.about_button_ready = band11::mount_list_about(
                     self.list,
@@ -477,7 +531,7 @@ impl Screen {
         if self.detail.is_none() {
             let viewport = device::display_profile().viewport;
             self.detail = mount_subpage(self.overlay.content, viewport, |parent| {
-                if self.band11 {
+                if is_band11(viewport) {
                     band11::mount_detail(parent, viewport, self.actions)
                 } else {
                     Self::mount_ring_detail(parent, viewport, self.actions)
@@ -588,6 +642,30 @@ impl Screen {
         self.show_current_page();
     }
 
+    pub fn detail_swipe(&mut self, event: Obj) {
+        #[cfg(target_arch = "wasm32")]
+        use aeris_ui::devbox::bindings::lvx_event_get_code;
+        #[cfg(not(target_arch = "wasm32"))]
+        use canopus_target_private::lvx_event_get_code;
+        if self.view != View::Detail || self.delete_open {
+            return;
+        }
+        match unsafe { lvx_event_get_code(event) } {
+            1 => self.swipe_start = lv::touch_point(event),
+            8 => {
+                if let (Some([start_x, start_y]), Some([end_x, end_y])) =
+                    (self.swipe_start.take(), lv::touch_point(event))
+                {
+                    let distance = (end_x - start_x).abs();
+                    if distance >= self.list_area.w / 4 && distance > (end_y - start_y).abs() {
+                        self.back();
+                    }
+                }
+            }
+            _ => self.swipe_start = None,
+        }
+    }
+
     pub fn back(&mut self) -> bool {
         if self.delete_open {
             self.cancel_delete();
@@ -620,7 +698,7 @@ impl Screen {
         if self.delete.is_none() {
             let viewport = device::display_profile().viewport;
             self.delete = mount_subpage(self.overlay.content, viewport, |parent| {
-                if self.band11 {
+                if is_band11(viewport) {
                     band11::mount_delete(parent, viewport, self.actions)
                 } else {
                     Self::mount_legacy_delete(parent, viewport, self.actions)
@@ -716,7 +794,20 @@ impl Screen {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_icon_context(&mut self, context: *const canopus_abi::CanopusContext) {
+        self.icon_context = context;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn invalidate_icons(&mut self) {
+        self.icons_changed = true;
+    }
+
     fn rebuild(&mut self, vault: &Vault, revision: u32) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let icon_scroll = (self.icons_changed && self.revision == revision && !self.list.is_null())
+            .then(|| unsafe { lvx_object_scroll_y(self.list) });
         if !self.list.is_null() {
             unsafe {
                 device::anim::settle();
@@ -735,20 +826,37 @@ impl Screen {
             return false;
         }
         unsafe { lvx_object_move_to_index(list, 0) };
-        let width = self.list_area.w - 8;
+        let side_gap = if is_redmi(device::display_profile().viewport) {
+            4
+        } else {
+            LIST_SIDE_GAP
+        };
+        let width = self.list_area.w - 2 * side_gap;
         let row_pitch = self.row_height + ROW_GAP;
         for (index, entry) in vault.iter().enumerate() {
-            let area = Rect::new(4, index as i32 * row_pitch, width, self.row_height);
-            let Some((card, code)) = mount_row(list, area, entry) else {
+            let area = Rect::new(side_gap, index as i32 * row_pitch, width, self.row_height);
+            let icon = bandtotp_core::icons::path(entry.issuer.as_str());
+            #[cfg(not(target_arch = "wasm32"))]
+            let available = crate::icons::cached(self.icon_context, &icon);
+            #[cfg(target_arch = "wasm32")]
+            let available = crate::browser::has_demo_icon(entry.issuer.as_str());
+            let Some((card, code)) = mount_row(list, area, entry, available.then_some(icon.as_slice())) else {
                 unsafe { lvx_object_delete(list) };
                 return false;
             };
             self.row_codes[index].label = code;
             lv::bind(card, self.actions.on_select, index);
         }
-        self.about_button_ready = !self.band11;
+        self.about_button_ready = !is_band11(device::display_profile().viewport);
         self.list = list;
         self.revision = revision;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.icons_changed = false;
+            if let Some(scroll) = icon_scroll {
+                unsafe { lvx_object_scroll_to_y(list, scroll, 0) };
+            }
+        }
         true
     }
 }
@@ -767,7 +875,7 @@ impl NavigationLayout {
         Self {
             x: safe.x,
             y: safe.y,
-            bottom: if viewport == DisplayProfile::REDMI_WATCH.viewport {
+            bottom: if is_redmi(viewport) {
                 REDMI_HEADER_HEIGHT
             } else {
                 safe.y + HEADER_HEIGHT
@@ -886,7 +994,7 @@ fn mount_page(
 ) -> Option<(Obj, i32)> {
     let surface = mount_surface(root, viewport)?;
     let safe = viewport.content();
-    let redmi = viewport == DisplayProfile::REDMI_WATCH.viewport;
+    let redmi = is_redmi(viewport);
     let options = HeaderOptions {
         style: HeaderStyle::CenterSimple,
         ..Default::default()
@@ -898,7 +1006,7 @@ fn mount_page(
     } else {
         safe.w - 148
     };
-    let title_x = viewport.bounds().center_x() - title_width / 2;
+    let title_x = viewport.bounds().center_x() - title_width / 2 + i32::from(!redmi);
     row_label(
         surface,
         Rect::new(title_x, title_y, title_width, 32),
@@ -933,7 +1041,7 @@ fn mount_list(parent: Obj, area: Rect, top: i32, bottom_padding: u32) -> Obj {
     list
 }
 
-fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
+fn mount_row(parent: Obj, area: Rect, entry: &Entry, icon: Option<&[u8]>) -> Option<(Obj, Obj)> {
     let card = unsafe { lv::card_in(parent, area) };
     if card.is_null() {
         return None;
@@ -943,9 +1051,10 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
 
     let company = brand::lookup(entry.issuer.as_str());
     let issuer = display_issuer(entry, company.mark);
+    let compact = area.h == COMPACT_ROW_HEIGHT;
+    let long_compact_code = compact && entry.digits > 6;
     let (logo, text_x, title_y, code_y, end_inset, code_font, code_size) =
-        if area.h == COMPACT_ROW_HEIGHT {
-            let long_code = entry.digits > 6;
+        if compact {
             (
                 Rect::new(
                     COMPACT_ROW_INSET,
@@ -954,48 +1063,77 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
                     COMPACT_ICON_SIZE,
                 ),
                 COMPACT_ROW_INSET + COMPACT_ICON_SIZE + 4,
-                19,
-                if long_code { 51 } else { 47 },
+                13,
+                if long_compact_code { 45 } else { 41 },
                 COMPACT_ROW_INSET,
-                if long_code {
-                    Font::Medium24
-                } else {
-                    Font::Demibold32
-                },
-                if long_code { 22 } else { 28 },
+                Font::Medium24,
+                if long_compact_code { 22 } else { 26 },
             )
         } else {
             let top = (area.h - ROW_HEIGHT) / 2;
             (
-                Rect::new(ROW_INSET, (area.h - LOGO_SIZE) / 2, LOGO_SIZE, LOGO_SIZE),
-                ROW_INSET + LOGO_SIZE + 16,
+                Rect::new(ROW_LOGO_INSET, (area.h - LOGO_SIZE) / 2, LOGO_SIZE, LOGO_SIZE),
+                ROW_LOGO_INSET + LOGO_SIZE + ROW_LOGO_GAP,
                 top + 16,
                 top + 48,
-                ROW_CODE_END_INSET,
+                ROW_DISCLOSURE_INSET + ROW_DISCLOSURE_SIZE + ROW_DISCLOSURE_GAP,
                 Font::Demibold32,
-                28,
+                if entry.digits > 6 { 26 } else { 28 },
             )
         };
     row_label(
         card,
-        Rect::new(text_x, title_y, area.w - text_x - ROW_INSET, 32),
+        Rect::new(text_x, title_y, area.w - text_x - end_inset.max(ROW_TITLE_END_INSET), 32),
         issuer,
         ROW_TITLE,
         Font::Medium24,
         22,
         1,
     )?;
+    let code_width = area.w - text_x - end_inset;
     let code = row_label(
         card,
-        Rect::new(text_x, code_y, area.w - text_x - end_inset, 42),
-        NO_CODE,
+        Rect::new(text_x, code_y, code_width, 42),
+        EMPTY_ROW_CODE,
         ROW_CODE,
         code_font,
         code_size,
         1,
     )?;
-    mount_logo(card, company, issuer, logo)?;
+    lv::linoval_code_px(
+        code,
+        code_width,
+        42,
+        code_size,
+        if long_compact_code {
+            COMPACT_LONG_CODE_SCALE
+        } else {
+            256
+        },
+    );
+    mount_logo(card, company, issuer, logo, icon)?;
+    if !compact {
+        unsafe {
+            lv::image_child(
+                card,
+                assets::CARD_CHEVRON,
+                area.w - ROW_DISCLOSURE_INSET - ROW_DISCLOSURE_SIZE,
+                (area.h - ROW_DISCLOSURE_SIZE) / 2,
+            );
+        }
+    }
     Some((card, code))
+}
+
+fn group_row_code(code: &str) -> heapless::String<10> {
+    let mut grouped = heapless::String::new();
+    for (index, character) in code.chars().enumerate() {
+        if index > 0 && index % 3 == 0 {
+            let _ = grouped.push(' ');
+        }
+        let _ = grouped.push(character);
+    }
+    grouped
 }
 
 fn row_label(
@@ -1018,9 +1156,9 @@ fn row_label(
     Some(label)
 }
 
-fn mount_logo(card: Obj, brand: brand::Brand, issuer: &str, area: Rect) -> Option<()> {
+fn mount_logo(card: Obj, brand: brand::Brand, issuer: &str, area: Rect, icon: Option<&[u8]>) -> Option<()> {
     let inset = (LOGO_SIZE - area.w) / 2;
-    let logo = brand.logo_path.map_or(NULL, |path| unsafe {
+    let logo = icon.map_or(NULL, |path| unsafe {
         lv::image(card, path, area.x - inset, area.y - inset)
     });
     if logo.is_null() {

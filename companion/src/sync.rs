@@ -1,17 +1,23 @@
 use std::collections::VecDeque;
 
-use bandtotp_core::{Entry, MAX_ENTRIES, sync::ACK_OK, wire};
+use bandtotp_core::{
+    Entry, MAX_ENTRIES, icons,
+    sync::{ACK_DUPLICATE, ACK_OK},
+    wire,
+};
 
-pub const TIMEOUT_PAYLOAD: &str = "bandtotp-sync-ack";
+pub const TIMEOUT_PAYLOAD: &str = "bandauth-sync-ack";
 const MAX_ATTEMPTS: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     List(u8),
+    Icon { index: u8, part: u8 },
     Ready,
     Entry(u8),
     Commit,
     Delete,
+    Reorder,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +25,7 @@ pub enum Operation {
     Read,
     Append(u8),
     Delete(u32),
+    Reorder,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -45,6 +52,7 @@ enum Reply {
     Status(u8),
     Count { count: u8, snapshot: u64 },
     Issuer(String),
+    Icon(u8),
 }
 
 pub struct Pending {
@@ -55,8 +63,14 @@ pub struct Pending {
     step: Step,
     count: u8,
     pub labels: Vec<String>,
+    pub duplicates: u8,
     frame: Option<wire::Frame>,
     entries: VecDeque<wire::Frame>,
+    icon_pixels: Vec<u8>,
+    uploaded: u8,
+    cached: u8,
+    unmatched: u8,
+    icon_error: Option<String>,
     phase: Phase,
     attempts: u8,
 }
@@ -110,6 +124,16 @@ impl Pending {
         )
     }
 
+    pub fn reorder(addr: String, tx: u32, snapshot: u64, order: &[u8]) -> Self {
+        Self::new(
+            addr,
+            tx,
+            Operation::Reorder,
+            Step::Reorder,
+            wire::reorder(tx, snapshot, order),
+        )
+    }
+
     fn new(addr: String, tx: u32, operation: Operation, step: Step, frame: wire::Frame) -> Self {
         Self {
             addr,
@@ -119,8 +143,14 @@ impl Pending {
             step,
             count: 0,
             labels: Vec::new(),
+            duplicates: 0,
             frame: Some(frame),
             entries: VecDeque::new(),
+            icon_pixels: Vec::new(),
+            uploaded: 0,
+            cached: 0,
+            unmatched: 0,
+            icon_error: None,
             phase: Phase::Ready,
             attempts: 0,
         }
@@ -187,7 +217,17 @@ impl Pending {
         }
     }
 
-    pub fn acknowledge(&mut self, addr: &str, message: wire::Message) -> Option<(u64, Next)> {
+    pub fn receive(&mut self, addr: &str, bytes: &[u8]) -> Option<(u64, Next)> {
+        if let Some((tx, index, part, status)) = icons::read_reply(bytes) {
+            if self.addr == addr && self.tx == tx && self.step == (Step::Icon { index, part }) {
+                return self.accept(Reply::Icon(status));
+            }
+            return None;
+        }
+        self.acknowledge(addr, wire::decode(bytes).ok()?)
+    }
+
+    fn acknowledge(&mut self, addr: &str, message: wire::Message) -> Option<(u64, Next)> {
         if self.addr != addr {
             return None;
         }
@@ -228,9 +268,8 @@ impl Pending {
             {
                 Reply::Status(status)
             }
-            (Step::Commit | Step::Delete, wire::Message::Ack { tx, status }) if self.tx == tx => {
-                Reply::Status(status)
-            }
+            (Step::Commit | Step::Delete | Step::Reorder, wire::Message::Ack { tx, status })
+                if self.tx == tx => Reply::Status(status),
             (Step::List(_), wire::Message::Ack { tx, status })
                 if self.tx == tx && status != ACK_OK =>
             {
@@ -238,6 +277,10 @@ impl Pending {
             }
             _ => return None,
         };
+        self.accept(reply)
+    }
+
+    fn accept(&mut self, reply: Reply) -> Option<(u64, Next)> {
         match &mut self.phase {
             Phase::Sending { early_ack } => {
                 early_ack.get_or_insert(reply);
@@ -262,6 +305,10 @@ impl Pending {
         Some(if self.attempts < MAX_ATTEMPTS {
             self.phase = Phase::Ready;
             Next::Send
+        } else if let Step::Icon { index, part } = self.step {
+            let reason = if send_failed { "发送失败" } else { "手环未确认" };
+            self.icon_error = Some(format!("第 {} 项图标第 {part} 包{reason}，已停止补发", index + 1));
+            self.finish(Ok(()))
         } else {
             self.finish(Err(Failure::Unconfirmed {
                 step: self.step,
@@ -279,10 +326,12 @@ impl Pending {
         match self.step {
             Step::List(wire::LIST_HEAD) => "正在读取手环数据…".to_string(),
             Step::List(index) => format!("正在读取服务 {}/{}…", index + 1, self.count),
+            Step::Icon { index, .. } => format!("正在检查手环图标 {}/{}…", index + 1, self.count),
             Step::Ready => "正在等待手环模块就绪…".to_string(),
             Step::Entry(index) => format!("正在传输密钥 {}/{}…", index + 1, self.count),
             Step::Commit => "正在等待手环保存密钥…".to_string(),
             Step::Delete => "正在等待手环确认删除…".to_string(),
+            Step::Reorder => "正在保存手环上的排序…".to_string(),
         }
     }
 
@@ -298,8 +347,11 @@ impl Pending {
                 return self.advance_list();
             }
             Reply::Status(status) => status,
+            Reply::Icon(status) => return self.advance_icon(status),
         };
-        if status != ACK_OK {
+        if status == ACK_DUPLICATE && matches!(self.step, Step::Entry(_)) {
+            self.duplicates += 1;
+        } else if status != ACK_OK {
             return self.finish(Err(Failure::Device {
                 step: self.step,
                 status,
@@ -308,8 +360,8 @@ impl Pending {
         let next_index = match self.step {
             Step::Ready => 0,
             Step::Entry(index) => index + 1,
-            Step::Commit | Step::Delete => return self.finish(Ok(())),
-            Step::List(_) => unreachable!(),
+            Step::Commit | Step::Delete | Step::Reorder => return self.finish(Ok(())),
+            Step::List(_) | Step::Icon { .. } => unreachable!(),
         };
         self.frame = self.entries.pop_front();
         self.step = if self.frame.is_some() {
@@ -325,10 +377,71 @@ impl Pending {
     fn advance_list(&mut self) -> Next {
         let index = self.labels.len() as u8;
         if index == self.count {
-            return self.finish(Ok(()));
+            return self.probe_icon(0);
         }
         self.step = Step::List(index);
         self.frame = Some(wire::list(self.tx, index));
+        self.attempts = 0;
+        self.phase = Phase::Ready;
+        Next::Send
+    }
+
+    pub fn icon_notice(&self) -> (String, bool) {
+        if self.count == 0 {
+            return (String::new(), false);
+        }
+        let mut summary = format!("图标：手环已保存 {}，已有 {}，未匹配 {}。", self.uploaded, self.cached, self.unmatched);
+        if let Some(error) = &self.icon_error {
+            summary.push_str(error);
+        }
+        (summary, self.icon_error.is_some())
+    }
+
+    fn probe_icon(&mut self, first: u8) -> Next {
+        self.icon_pixels.clear();
+        for index in first..self.count {
+            let issuer = &self.labels[usize::from(index)];
+            if self.labels[..usize::from(index)].contains(issuer) {
+                continue;
+            }
+            if crate::icons::icon(issuer).is_none() {
+                self.unmatched += 1;
+                continue;
+            }
+            return self.send_icon(index, 0, icons::request(self.tx, index, 0, &[]));
+        }
+        self.finish(Ok(()))
+    }
+
+    fn advance_icon(&mut self, status: u8) -> Next {
+        let Step::Icon { index, part } = self.step else {
+            unreachable!()
+        };
+        if status != icons::MISSING || part == icons::LAST {
+            match (status, part) {
+                (icons::PRESENT, 0) => self.cached += 1,
+                (icons::PRESENT, _) => self.uploaded += 1,
+                _ => self.icon_error = Some(format!("第 {} 项图标第 {part} 包被手环拒绝", index + 1)),
+            }
+            return self.probe_icon(index + 1);
+        }
+        if part == 0 {
+            let icon =
+                crate::icons::icon(&self.labels[usize::from(index)]).and_then(crate::icons::pixels);
+            let Some(pixels) = icon else {
+                self.icon_error = Some(format!("第 {} 项图标解码失败，未发送", index + 1));
+                return self.probe_icon(index + 1);
+            };
+            self.icon_pixels = pixels;
+        }
+        let next = part + 1;
+        let frame = icons::request(self.tx, index, next, &self.icon_pixels[icons::range(next)]);
+        self.send_icon(index, next, frame)
+    }
+
+    fn send_icon(&mut self, index: u8, part: u8, frame: wire::Frame) -> Next {
+        self.step = Step::Icon { index, part };
+        self.frame = Some(frame);
         self.attempts = 0;
         self.phase = Phase::Ready;
         Next::Send
@@ -359,6 +472,68 @@ mod tests {
 
     fn reply(frame: wire::Frame) -> wire::Message {
         wire::decode(&frame).unwrap()
+    }
+
+    #[test]
+    fn reading_uploads_only_missing_icons_and_keeps_the_read_on_timeout() {
+        let issuer = heapless::String::try_from("Binance.com").unwrap();
+        for cached in [false, true] {
+            let mut pending = Pending::read("band".to_owned(), 41);
+            let snapshot = 41;
+            let accept = |pending: &mut Pending, reply: wire::Frame| {
+                let sent = pending.start_send(clock_time).unwrap().unwrap();
+                assert_eq!(pending.sent(false, || 7), Next::Wait);
+                (sent, pending.receive("band", &reply).unwrap().1)
+            };
+            assert_eq!(
+                accept(&mut pending, wire::list_head(41, 1, snapshot)).1,
+                Next::Send
+            );
+            assert_eq!(
+                accept(&mut pending, wire::list_item(41, 0, snapshot, &issuer)).1,
+                Next::Send
+            );
+            let (probe, next) = accept(&mut pending, icons::reply(41, 0, 0, u8::from(cached)));
+            assert_eq!(icons::read_request(&probe), Some((41, 0, 0, [].as_slice())));
+            if cached {
+                assert_eq!(next, Next::Finish(Ok(())));
+                continue;
+            }
+            assert_eq!(next, Next::Send);
+            let mut received = Vec::new();
+            for part in 1..=icons::LAST {
+                let final_part = part == icons::LAST;
+                let (sent, next) = accept(
+                    &mut pending,
+                    icons::reply(41, 0, part, u8::from(final_part)),
+                );
+                let (_, _, actual_part, pixels) = icons::read_request(&sent).unwrap();
+                assert_eq!(actual_part, part);
+                received.extend_from_slice(pixels);
+                assert_eq!(
+                    next,
+                    if final_part {
+                        Next::Finish(Ok(()))
+                    } else {
+                        Next::Send
+                    }
+                );
+            }
+            assert_eq!(
+                received,
+                crate::icons::pixels(crate::icons::icon("Binance.com").unwrap()).unwrap()
+            );
+        }
+        let mut pending = Pending::read("band".to_owned(), 42);
+        pending.labels.push("Binance.com".to_owned());
+        pending.count = 1;
+        pending.probe_icon(0);
+        for expected in [Next::Send, Next::Finish(Ok(()))] {
+            pending.start_send(clock_time).unwrap().unwrap();
+            pending.sent(false, || 7);
+            assert_eq!(pending.timed_out(7), Some(expected));
+        }
+        assert_eq!(pending.labels, ["Binance.com"]);
     }
 
     #[test]
@@ -494,10 +669,12 @@ mod tests {
     }
 
     #[test]
-    fn read_append_read_and_batch_delete_against_the_band_receiver() {
+    fn read_append_reorder_and_batch_delete_against_the_band_receiver() {
         let encoded = data_encoding::BASE32_NOPAD.encode(b"fixture entry seed");
+        let other = data_encoding::BASE32_NOPAD.encode(b"other entry seed");
+        let third = data_encoding::BASE32_NOPAD.encode(b"third entry seed");
         let text = format!(
-            "otpauth://totp/Before%3Ademo?secret={encoded}\notpauth://totp/Two%3Ademo?secret={encoded}\notpauth://totp/Three%3Ademo?secret={encoded}"
+            "otpauth://totp/Before%3Ademo?secret={encoded}\notpauth://totp/Two%3Ademo?secret={other}\notpauth://totp/Three%3Ademo?secret={third}"
         );
         let entries = crate::formats::auto_import(text.as_bytes()).unwrap();
         let mut receiver = SyncReceiver::new();
@@ -511,14 +688,18 @@ mod tests {
         );
         assert_eq!(first.labels, ["Before"]);
 
-        let mut append =
-            Pending::append("band".to_owned(), 91, first.snapshot, &entries[1..]).unwrap();
+        let mut incoming = entries.clone();
+        let mut renamed = entries[1].clone();
+        renamed.issuer = "Other label".try_into().unwrap();
+        incoming.insert(2, renamed);
+        let mut append = Pending::append("band".to_owned(), 91, first.snapshot, &incoming).unwrap();
         assert_eq!(
             transfer(&mut append, &mut receiver, &mut now, |vault| vault
                 .as_slice()
                 == entries),
             Ok(())
         );
+        assert_eq!(append.duplicates, 2);
         let mut second = Pending::read("band".to_owned(), 92);
         assert_eq!(
             transfer(&mut second, &mut receiver, &mut now, no_write),
@@ -526,14 +707,25 @@ mod tests {
         );
         assert_eq!(second.labels, ["Before", "Two", "Three"]);
 
-        let mut delete = Pending::delete("band".to_owned(), 93, second.snapshot, 0b110);
+        let mut reorder = Pending::reorder("band".to_owned(), 93, second.snapshot, &[2, 0, 1]);
+        assert_eq!(
+            transfer(&mut reorder, &mut receiver, &mut now, |vault| {
+                vault[0] == entries[2] && vault[1] == entries[0] && vault[2] == entries[1]
+            }),
+            Ok(())
+        );
+        let mut reordered = Pending::read("band".to_owned(), 94);
+        assert_eq!(transfer(&mut reordered, &mut receiver, &mut now, no_write), Ok(()));
+        assert_eq!(reordered.labels, ["Three", "Before", "Two"]);
+
+        let mut delete = Pending::delete("band".to_owned(), 95, reordered.snapshot, 0b101);
         assert_eq!(
             transfer(&mut delete, &mut receiver, &mut now, |vault| vault
                 .as_slice()
                 == &entries[..1]),
             Ok(())
         );
-        let mut last = Pending::read("band".to_owned(), 94);
+        let mut last = Pending::read("band".to_owned(), 96);
         assert_eq!(
             transfer(&mut last, &mut receiver, &mut now, no_write),
             Ok(())

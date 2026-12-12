@@ -1,5 +1,5 @@
 use base64::Engine;
-use std::{env, fmt::Write, fs, path::Path};
+use std::{env, fs, path::Path};
 
 fn main() {
     println!("cargo:rerun-if-changed=manifest.json");
@@ -28,24 +28,9 @@ fn main() {
 
 fn build_icons() {
     let assets = Path::new("../watch/bandtotp/assets");
-    let brands = assets.join("brands");
-    println!("cargo:rerun-if-changed={}", assets.display());
-    let mut files = fs::read_dir(brands)
-        .unwrap()
-        .map(|item| item.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
-        .collect::<Vec<_>>();
-    files.sort();
-    let mark = icon(&assets.join("bandtotp-mark.bin"));
-    let mut source = format!(
-        "const APP_MARK: &str = {mark:?};\nfn brand_icon_src(name: &str) -> Option<&'static str> {{\n    Some(match name {{\n"
-    );
-    for path in files {
-        let name = path.file_stem().unwrap().to_str().unwrap();
-        let data = icon(&path);
-        writeln!(source, "        {name:?} => {data:?},").unwrap();
-    }
-    source.push_str("        _ => return None,\n    })\n}\n");
+    let mark = assets.join("bandtotp-mark.bin");
+    println!("cargo:rerun-if-changed={}", mark.display());
+    let source = format!("const APP_MARK: &str = {:?};\n", icon(&mark));
     fs::write(
         Path::new(&env::var_os("OUT_DIR").unwrap()).join("brand_icons.rs"),
         source,
