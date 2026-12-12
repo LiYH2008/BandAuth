@@ -21,6 +21,7 @@ files = [
     "assets/edge-10pro.bin",
     "assets/home-footer-fade.bin",
     "assets/Lucide-ISC.md",
+    "vendor/aeris-ui/crates/aeris-ui/fonts/OFL.txt",
     "assets/bandtotp-mark.bin",
     "assets/bandtotp-mark-large.bin",
     "assets/brands/ATTRIBUTION.md",

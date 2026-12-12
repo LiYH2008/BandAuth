@@ -37,17 +37,19 @@ use canopus_target_private::{
 use crate::brand;
 
 const ROW_HEIGHT: i32 = 106;
-const COMPACT_ROW_HEIGHT: i32 = 104;
+const COMPACT_ROW_HEIGHT: i32 = 96;
+const COMPACT_ROW_GAP: i32 = 16;
 const ROW_GAP: i32 = 8;
 const PRO_HEADER_GAP: i32 = 4;
 const ROW_LOGO_INSET: i32 = 28;
 const ROW_TITLE_END_INSET: i32 = 16;
 const ROW_LOGO_GAP: i32 = 16;
 const ROW_DISCLOSURE_SIZE: i32 = 40;
-const ROW_DISCLOSURE_INSET: i32 = 18;
+const ROW_DISCLOSURE_INSET: i32 = 24;
 const ROW_DISCLOSURE_GAP: i32 = 12;
 const COMPACT_ICON_SIZE: i32 = 40;
 const COMPACT_ROW_INSET: i32 = 12;
+const COMPACT_LONG_CODE_SCALE: i32 = 208;
 const DETAIL_RING_SIZE: i32 = 324;
 const PRO_CODE_WIDTH: i32 = 272;
 const PRO_CODE_HEIGHT: i32 = 58;
@@ -64,6 +66,7 @@ const PAD_BOTTOM: u32 = 17;
 const BG_COLOR: u32 = 28;
 const TEXT_ALIGN: u32 = 94;
 const NO_CODE: &str = "—";
+const EMPTY_ROW_CODE: &str = "–";
 const NULL: Obj = core::ptr::null_mut();
 type Callback = extern "C" fn(Obj);
 
@@ -110,9 +113,10 @@ impl RowCode {
             return;
         }
         let code = now.and_then(|second| entry.code(second).ok());
+        let grouped = code.as_ref().map(|code| group_row_code(code.as_str()));
         set_label(
             self.label,
-            code.as_ref().map_or(NO_CODE, |code| code.as_str()),
+            grouped.as_ref().map_or(EMPTY_ROW_CODE, |code| code.as_str()),
         );
         self.counter = counter;
     }
@@ -447,7 +451,7 @@ impl Screen {
         unsafe { lvx_set_hidden(self.notice, u32::from(!vault.is_empty() && !storage_error)) };
         if self.view == View::List {
             if !self.about_button_ready {
-                let row_pitch = self.row_height + ROW_GAP;
+                let row_pitch = self.row_pitch();
                 self.about_button_ready = band11::mount_list_about(
                     self.list,
                     self.list_area.w,
@@ -746,7 +750,7 @@ impl Screen {
         }
         unsafe { lvx_object_move_to_index(list, 0) };
         let width = self.list_area.w - 8;
-        let row_pitch = self.row_height + ROW_GAP;
+        let row_pitch = self.row_pitch();
         for (index, entry) in vault.iter().enumerate() {
             let area = Rect::new(4, index as i32 * row_pitch, width, self.row_height);
             let Some((card, code)) = mount_row(list, area, entry) else {
@@ -760,6 +764,10 @@ impl Screen {
         self.list = list;
         self.revision = revision;
         true
+    }
+
+    fn row_pitch(&self) -> i32 {
+        self.row_height + if self.band11 { COMPACT_ROW_GAP } else { ROW_GAP }
     }
 }
 
@@ -954,9 +962,9 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
     let company = brand::lookup(entry.issuer.as_str());
     let issuer = display_issuer(entry, company.mark);
     let compact = area.h == COMPACT_ROW_HEIGHT;
+    let long_compact_code = compact && entry.digits > 6;
     let (logo, text_x, title_y, code_y, end_inset, code_font, code_size) =
         if compact {
-            let long_code = entry.digits > 6;
             (
                 Rect::new(
                     COMPACT_ROW_INSET,
@@ -965,15 +973,11 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
                     COMPACT_ICON_SIZE,
                 ),
                 COMPACT_ROW_INSET + COMPACT_ICON_SIZE + 4,
-                19,
-                if long_code { 51 } else { 47 },
+                15,
+                if long_compact_code { 47 } else { 43 },
                 COMPACT_ROW_INSET,
-                if long_code {
-                    Font::Medium24
-                } else {
-                    Font::Demibold32
-                },
-                if long_code { 22 } else { 28 },
+                Font::Medium24,
+                if long_compact_code { 22 } else { 26 },
             )
         } else {
             let top = (area.h - ROW_HEIGHT) / 2;
@@ -984,7 +988,7 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
                 top + 48,
                 ROW_DISCLOSURE_INSET + ROW_DISCLOSURE_SIZE + ROW_DISCLOSURE_GAP,
                 Font::Demibold32,
-                28,
+                if entry.digits > 6 { 26 } else { 28 },
             )
         };
     row_label(
@@ -996,15 +1000,27 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
         22,
         1,
     )?;
+    let code_width = area.w - text_x - end_inset;
     let code = row_label(
         card,
-        Rect::new(text_x, code_y, area.w - text_x - end_inset, 42),
-        NO_CODE,
+        Rect::new(text_x, code_y, code_width, 42),
+        EMPTY_ROW_CODE,
         ROW_CODE,
         code_font,
         code_size,
         1,
     )?;
+    lv::linoval_code_px(
+        code,
+        code_width,
+        42,
+        code_size,
+        if long_compact_code {
+            COMPACT_LONG_CODE_SCALE
+        } else {
+            256
+        },
+    );
     mount_logo(card, company, issuer, logo)?;
     if !compact {
         unsafe {
@@ -1017,6 +1033,17 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
         }
     }
     Some((card, code))
+}
+
+fn group_row_code(code: &str) -> heapless::String<10> {
+    let mut grouped = heapless::String::new();
+    for (index, character) in code.chars().enumerate() {
+        if index > 0 && index % 3 == 0 {
+            let _ = grouped.push(' ');
+        }
+        let _ = grouped.push(character);
+    }
+    grouped
 }
 
 fn row_label(

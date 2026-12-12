@@ -127,6 +127,21 @@ pub fn text_px(object: Obj, width: i32, height: i32, align: u32, font: Font, px:
     }
 }
 
+pub fn linoval_code_px(object: Obj, width: i32, height: i32, px: i32, scale_x: i32) {
+    if object.is_null() {
+        return;
+    }
+    let line_height = super::linoval::apply_code(object, px);
+    let source_width = (width * 256 + scale_x - 1) / scale_x;
+    unsafe { lvx_object_set_size(object, source_width, height.max(line_height)) };
+    style(object, TRANSLATE_X, 0);
+    style(object, TRANSLATE_Y, 0);
+    style(object, TRANSFORM_PIVOT_X, 0);
+    style(object, TRANSFORM_PIVOT_Y, 0);
+    style(object, TRANSFORM_SCALE_X, scale_x as u32);
+    style(object, TRANSFORM_SCALE_Y, 256);
+}
+
 pub(super) fn text_translation_x(width: i32, align: u32, font: Font, px: i32) -> i32 {
     if cfg!(any(feature = "gallery-assets", target_os = "emscripten")) || px <= 0 {
         return 0;

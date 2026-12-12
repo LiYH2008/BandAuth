@@ -181,6 +181,15 @@ pub(super) fn apply_clock(label: Obj) {
     );
 }
 
+pub(super) fn apply_code(label: Obj, px: i32) -> i32 {
+    let native = match px {
+        22 => &MEDIUM_22,
+        26 => &MEDIUM_26,
+        _ => &MEDIUM_28,
+    };
+    apply_native(label, native)
+}
+
 pub(super) fn apply(label: Obj, font: Font, px: i32) -> i32 {
     let native = match (font, px) {
         (Font::Small24, 22) => &REGULAR_22,
@@ -220,6 +229,10 @@ pub(super) fn apply(label: Obj, font: Font, px: i32) -> i32 {
         #[cfg(feature = "gallery-assets")]
         (Font::Rounded44, _) => &ROUNDED_44,
     };
+    apply_native(label, native)
+}
+
+fn apply_native(label: Obj, native: &'static NativeFont) -> i32 {
     lv::style(
         label,
         TEXT_FONT,
