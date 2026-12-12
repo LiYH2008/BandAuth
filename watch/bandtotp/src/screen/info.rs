@@ -5,10 +5,9 @@ use aeris_ui::{
 };
 
 use super::{
-    lv, lvx_image_set_scale, lvx_object_clear_flag, mount_list, mount_surface, page_indicator,
-    set_label, Callback, Color, DisplayProfile, Font, FooterLayout, HeaderBar, HeaderOptions,
-    HeaderStyle, Obj, Rect, Viewport, ABOUT_GLOW, APP_MARK, LARGE_APP_MARK, NULL, ROW_GAP,
-    TEXT_ALIGN,
+    lv, lvx_object_clear_flag, mount_list, mount_surface, page_indicator, set_label, Callback, Color,
+    DisplayProfile, Font, FooterLayout, HeaderBar, HeaderOptions, HeaderStyle, Obj, Rect, Viewport,
+    ABOUT_GLOW, APP_MARK, LARGE_APP_MARK, NULL, ROW_GAP, TEXT_ALIGN,
 };
 
 const APP_NAME: &str = "BandAuth";
@@ -148,13 +147,11 @@ pub(super) fn mount_glow(parent: Obj, viewport: Viewport, index: i32) -> Option<
     }
     let bounds = viewport.bounds();
     let height = bounds.h * 78 / 100;
-    lv::style(image, lv::TRANSFORM_PIVOT_X, 0);
-    lv::style(image, lv::TRANSFORM_PIVOT_Y, 0);
     unsafe {
-        lvx_image_set_scale(
+        lv::scale_image_from_top_left(
             image,
-            ((bounds.w + 1) * 256 + GLOW_WIDTH - 1) / GLOW_WIDTH,
-            (height * 256 + GLOW_HEIGHT - 1) / GLOW_HEIGHT,
+            [GLOW_WIDTH, GLOW_HEIGHT],
+            Rect::new(0, 0, bounds.w + 1, height),
         );
         lvx_object_clear_flag(image, lv::CLICKABLE | lv::SCROLLABLE);
         super::lvx_object_move_to_index(image, index);

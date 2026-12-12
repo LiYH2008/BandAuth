@@ -29,7 +29,7 @@ pub const BG_OPA: u32 = 29;
 pub(super) const BG_GRAD_DIR: u32 = 32;
 pub(super) const BG_GRAD_COLOR: u32 = 35;
 pub(super) const IMAGE_OPA: u32 = 68;
-pub(super) const RADIUS: u32 = 44;
+pub(super) const RADIUS: u32 = 12;
 const BORDER_WIDTH: u32 = 48;
 const BORDER_OPA: u32 = 50;
 const IMAGE_RECOLOR: u32 = 69;
@@ -801,17 +801,39 @@ unsafe fn nine_patch_slice(
             style(child, OPA, opacity);
         }
         if resized {
-            // LVGL may round the last transformed column inward. Cover an
-            // extra column when stretching and clip it to the assigned slice.
-            let width = rect.w + i32::from(rect.w > source_width);
-            style(child, TRANSFORM_PIVOT_X, 0);
-            style(child, TRANSFORM_PIVOT_Y, 0);
-            lvx_image_set_scale(
+            let bleed_x = i32::from(rect.w != source_width);
+            let bleed_y = i32::from(rect.h != source_height);
+            scale_image_from_top_left(
                 child,
-                (width * 256 + source_width - 1) / source_width,
-                (rect.h * 256 + source_height - 1) / source_height,
+                [source_width, source_height],
+                Rect::new(
+                    -bleed_x,
+                    -bleed_y,
+                    rect.w + 2 * bleed_x,
+                    rect.h + 2 * bleed_y,
+                ),
             );
         }
+    }
+}
+
+/// Scales a freshly created LVGL image with the default center pivot into `area`.
+///
+/// # Safety
+/// `image` must be a live LVGL image on the UI thread. Both source dimensions
+/// must be positive and match the image descriptor.
+pub unsafe fn scale_image_from_top_left(image: Obj, [width, height]: [i32; 2], area: Rect) {
+    let scale_x = (area.w * 256 + width - 1) / width;
+    let scale_y = (area.h * 256 + height - 1) / height;
+    let pivot_offset = |size: i32, scale: i32| (size / 2 * (scale - 256) + 255).div_euclid(256);
+    unsafe {
+        lvx_object_align(
+            image,
+            ALIGN_TOP_LEFT,
+            area.x + pivot_offset(width, scale_x),
+            area.y + pivot_offset(height, scale_y),
+        );
+        lvx_image_set_scale(image, scale_x, scale_y);
     }
 }
 
