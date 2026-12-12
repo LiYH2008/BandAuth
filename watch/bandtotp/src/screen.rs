@@ -39,7 +39,9 @@ use crate::brand;
 const ROW_HEIGHT: i32 = 106;
 const COMPACT_ROW_HEIGHT: i32 = 104;
 const ROW_GAP: i32 = 8;
-const ROW_INSET: i32 = 16;
+const PRO_HEADER_GAP: i32 = 4;
+const ROW_TITLE_END_INSET: i32 = 16;
+const ROW_LOGO_GAP: i32 = 16;
 const COMPACT_ICON_SIZE: i32 = 40;
 const COMPACT_ROW_INSET: i32 = 12;
 const DETAIL_RING_SIZE: i32 = 324;
@@ -187,7 +189,12 @@ impl Screen {
         } else {
             navigation.bottom
         };
-        let list_inset = header_bottom + ROW_GAP;
+        let list_inset = header_bottom
+            + if viewport == Viewport::BAND_10_PRO {
+                PRO_HEADER_GAP
+            } else {
+                ROW_GAP
+            };
         let overlay = unsafe { dialog::layers_for_viewport(root, viewport) }?;
         let notice = unsafe {
             lv::label(
@@ -967,8 +974,8 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
         } else {
             let top = (area.h - ROW_HEIGHT) / 2;
             (
-                Rect::new(ROW_INSET, (area.h - LOGO_SIZE) / 2, LOGO_SIZE, LOGO_SIZE),
-                ROW_INSET + LOGO_SIZE + 16,
+                Rect::new(logo_x, (area.h - LOGO_SIZE) / 2, LOGO_SIZE, LOGO_SIZE),
+                logo_x + LOGO_SIZE + ROW_LOGO_GAP,
                 top + 16,
                 top + 48,
                 ROW_CODE_END_INSET,
@@ -978,7 +985,7 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
         };
     row_label(
         card,
-        Rect::new(text_x, title_y, area.w - text_x - ROW_INSET, 32),
+        Rect::new(text_x, title_y, area.w - text_x - ROW_TITLE_END_INSET, 32),
         issuer,
         ROW_TITLE,
         Font::Medium24,
@@ -1005,6 +1012,7 @@ fn row_label(
     color: u32,
     font: Font,
     size: i32,
+            let logo_x = area.w / 6;
     align: u32,
 ) -> Option<Obj> {
     let label = unsafe { lv::label(parent, b"\0", area.x, area.y, area.w, area.h, color, font) };
