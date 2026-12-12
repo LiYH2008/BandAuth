@@ -40,15 +40,18 @@ const ROW_HEIGHT: i32 = 106;
 const COMPACT_ROW_HEIGHT: i32 = 104;
 const ROW_GAP: i32 = 8;
 const PRO_HEADER_GAP: i32 = 4;
+const ROW_LOGO_INSET: i32 = 28;
 const ROW_TITLE_END_INSET: i32 = 16;
 const ROW_LOGO_GAP: i32 = 16;
+const ROW_DISCLOSURE_SIZE: i32 = 40;
+const ROW_DISCLOSURE_INSET: i32 = 18;
+const ROW_DISCLOSURE_GAP: i32 = 12;
 const COMPACT_ICON_SIZE: i32 = 40;
 const COMPACT_ROW_INSET: i32 = 12;
 const DETAIL_RING_SIZE: i32 = 324;
 const PRO_CODE_WIDTH: i32 = 272;
 const PRO_CODE_HEIGHT: i32 = 58;
 const PRO_CODE_SIZE: i32 = 49;
-const ROW_CODE_END_INSET: i32 = 10;
 const ROW_BACKGROUND: u32 = 0x242424;
 const ROW_TITLE: u32 = 0xB8B8B8;
 const ROW_CODE: u32 = 0xFFFFFF;
@@ -950,8 +953,9 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
 
     let company = brand::lookup(entry.issuer.as_str());
     let issuer = display_issuer(entry, company.mark);
+    let compact = area.h == COMPACT_ROW_HEIGHT;
     let (logo, text_x, title_y, code_y, end_inset, code_font, code_size) =
-        if area.h == COMPACT_ROW_HEIGHT {
+        if compact {
             let long_code = entry.digits > 6;
             (
                 Rect::new(
@@ -974,18 +978,18 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
         } else {
             let top = (area.h - ROW_HEIGHT) / 2;
             (
-                Rect::new(logo_x, (area.h - LOGO_SIZE) / 2, LOGO_SIZE, LOGO_SIZE),
-                logo_x + LOGO_SIZE + ROW_LOGO_GAP,
+                Rect::new(ROW_LOGO_INSET, (area.h - LOGO_SIZE) / 2, LOGO_SIZE, LOGO_SIZE),
+                ROW_LOGO_INSET + LOGO_SIZE + ROW_LOGO_GAP,
                 top + 16,
                 top + 48,
-                ROW_CODE_END_INSET,
+                ROW_DISCLOSURE_INSET + ROW_DISCLOSURE_SIZE + ROW_DISCLOSURE_GAP,
                 Font::Demibold32,
                 28,
             )
         };
     row_label(
         card,
-        Rect::new(text_x, title_y, area.w - text_x - ROW_TITLE_END_INSET, 32),
+        Rect::new(text_x, title_y, area.w - text_x - end_inset.max(ROW_TITLE_END_INSET), 32),
         issuer,
         ROW_TITLE,
         Font::Medium24,
@@ -1002,6 +1006,16 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
         1,
     )?;
     mount_logo(card, company, issuer, logo)?;
+    if !compact {
+        unsafe {
+            lv::image_child(
+                card,
+                assets::CARD_CHEVRON,
+                area.w - ROW_DISCLOSURE_INSET - ROW_DISCLOSURE_SIZE,
+                (area.h - ROW_DISCLOSURE_SIZE) / 2,
+            );
+        }
+    }
     Some((card, code))
 }
 
@@ -1012,7 +1026,6 @@ fn row_label(
     color: u32,
     font: Font,
     size: i32,
-            let logo_x = area.w / 6;
     align: u32,
 ) -> Option<Obj> {
     let label = unsafe { lv::label(parent, b"\0", area.x, area.y, area.w, area.h, color, font) };

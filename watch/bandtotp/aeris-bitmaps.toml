@@ -15,6 +15,7 @@ common = [
 
 [targets]
 "xiaomi-band-10-pro-3.101.043" = [
+    "card-chevron.bin",
     "header-left.bin:Background",
     "header-right.bin:Background",
     "header-icon-back.bin",
