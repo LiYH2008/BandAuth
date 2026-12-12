@@ -232,7 +232,7 @@ fn demo_vault() -> Option<Vault> {
             "demo@gmail.com",
             b"12345678901234567890123456789012".as_slice(),
             Algorithm::Sha256,
-            8,
+            6,
         ),
         (
             "Steam",

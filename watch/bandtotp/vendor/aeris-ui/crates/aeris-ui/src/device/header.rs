@@ -61,7 +61,7 @@ pub struct RouteTitle {
 }
 
 impl RouteTitle {
-    pub(super) fn translate(self, offset: i32) {
+    pub fn translate(self, offset: i32) {
         lv::style(self.object, lv::TRANSLATE_X, (self.base_x + offset) as u32);
     }
 }
@@ -1009,6 +1009,7 @@ struct Header {
     clock_edge_x: i32,
     primary: Obj,
     secondary: Obj,
+    title_base_x: [i32; 2],
     quick_first: bool,
     progress: i32,
     from: i32,
@@ -1084,6 +1085,12 @@ fn set_title_style(object: Obj, width: i32, height: i32, align: TextAlign) {
         Font::Small24,
         crate::TextSize::Body.apx(),
     );
+}
+
+fn title_base_x(layout: HeaderLayout) -> i32 {
+    let [_, _, width, _] = text_area(layout.title.unwrap(), layout.title_align);
+    let px = super::display_profile().viewport.apx(crate::TextSize::Body.apx());
+    lv::text_translation_x(width, text_align(layout.title_align), Font::Small24, px)
 }
 
 unsafe fn place_title(object: Obj, title: &[u8], layout: HeaderLayout) {
@@ -1216,6 +1223,7 @@ pub unsafe fn build(
             clock_edge_x,
             primary,
             secondary,
+            title_base_x: [title_base_x(centered); 2],
             quick_first: false,
             progress: 0,
             from: 0,
@@ -1258,7 +1266,7 @@ pub unsafe fn build_secondary(
         lv::bind(back.root, on_back, 0);
         lv::bind(action.root, on_action, 0);
 
-        let (clock, clock_center_x, clock_edge_x) = moving_clock(root, centered);
+        let (clock, clock_center_x, clock_edge_x) = secondary_clock(root, centered);
         let primary = new_title(root, titles[0], centered);
         let secondary = new_title(root, titles[1], layout(false));
         let mut header = Header {
@@ -1272,6 +1280,7 @@ pub unsafe fn build_secondary(
             clock_edge_x,
             primary,
             secondary,
+            title_base_x: [title_base_x(centered) + 1, title_base_x(layout(false))],
             quick_first: false,
             progress: 0,
             from: 0,
@@ -1283,6 +1292,31 @@ pub unsafe fn build_secondary(
         header.finish();
         *secondary_state() = Some(header);
     }
+}
+
+unsafe fn secondary_clock(root: Obj, centered: HeaderLayout) -> (Obj, i32, i32) {
+    let width = centered.frame.w;
+    let time = page::clock_bytes();
+    let (clock, bitmap) = unsafe {
+        font::clock(root, &time, [0, centered.time.y, width, centered.time.h], 2)
+    };
+    let px = super::display_profile().viewport.apx(Apx::new(4));
+    let rendered_width = if bitmap {
+        let atlas_width = core::str::from_utf8(&time[..5])
+            .ok()
+            .and_then(|text| font::CLOCK.atlas.width(text))
+            .unwrap_or(66);
+        (atlas_width * px + 13) / 26
+    } else {
+        66
+    };
+    let center_x = if bitmap {
+        0
+    } else {
+        lv::text_translation_x(width, 2, Font::Small24, px)
+    };
+    let edge_x = layout(false).time.right() - RIGHT_INSET - (width + rendered_width) / 2;
+    (clock, center_x, edge_x + center_x)
 }
 
 unsafe fn moving_clock(root: Obj, centered: HeaderLayout) -> (Obj, i32, i32) {
@@ -1335,6 +1369,10 @@ pub fn configure(quick_first: bool, mine: &[u8], quick: &[u8]) {
         place_title(header.primary, primary, layout(!quick_first));
         place_title(header.secondary, secondary, layout(quick_first));
     }
+    header.title_base_x = [
+        title_base_x(layout(!quick_first)),
+        title_base_x(layout(quick_first)),
+    ];
     header.painted = None;
 }
 
@@ -1442,8 +1480,8 @@ impl Header {
             offsets: [
                 self.clock_center_x
                     + (self.clock_edge_x - self.clock_center_x) * (FULL - add) / FULL,
-                primary_x,
-                secondary_x,
+                primary_x + self.title_base_x[0],
+                secondary_x + self.title_base_x[1],
                 TITLE_TRAVEL * (FULL - add) / FULL,
             ],
             opacity: fade.map(opacity),

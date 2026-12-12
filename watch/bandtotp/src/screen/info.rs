@@ -17,6 +17,7 @@ const ONE_LINE: i32 = 104;
 const TWO_LINES: i32 = 140;
 const MARK_SIZE: i32 = 54;
 const LARGE_MARK_SIZE: i32 = 92;
+const ABOUT_LEFT_NUDGE: i32 = 6;
 const GLOW_WIDTH: i32 = 128;
 const GLOW_HEIGHT: i32 = 96;
 const TRANSFORM_ROTATION: u32 = 110;
@@ -54,15 +55,22 @@ pub(super) fn mount_about(
         mount_identity(surface, area)?;
         (surface, area, area.y + 80)
     };
+    let credits_x = area.x + ABOUT_LEFT_NUDGE;
+    let credits_width = area.w - ABOUT_LEFT_NUDGE;
     text(
         content,
-        Rect::new(area.x, credits_top, area.w, credit_height),
+        Rect::new(credits_x, credits_top, credits_width, credit_height),
         "开发者",
         "其核",
     )?;
     text(
         content,
-        Rect::new(area.x, credits_top + credit_height, area.w, credit_height),
+        Rect::new(
+            credits_x,
+            credits_top + credit_height,
+            credits_width,
+            credit_height,
+        ),
         "特别感谢",
         "安龙",
     )?;
@@ -110,7 +118,7 @@ fn mount_scroll_fades(parent: Obj, area: Rect) -> Option<()> {
 }
 
 fn mount_identity(parent: Obj, area: Rect) -> Option<()> {
-    let icon_x = area.x + 18;
+    let icon_x = area.x + 18 + ABOUT_LEFT_NUDGE;
     let icon_y = area.y + 18;
     mount_mark(parent, APP_MARK, icon_x, icon_y)?;
     let text_x = icon_x + MARK_SIZE + 14;

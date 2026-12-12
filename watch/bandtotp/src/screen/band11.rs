@@ -203,6 +203,9 @@ fn mount_header(parent: Obj, viewport: Viewport, title: &str) -> Option<i32> {
         ..Default::default()
     };
     let header = unsafe { HeaderBar::new_for_viewport(parent, viewport, title, None, options) }?;
+    if let Some(title) = header.route_title() {
+        title.translate(1);
+    }
     let shade = unsafe { lv::image(header.root(), assets::HEADER_BACKGROUND, 0, 0) };
     if shade.is_null() {
         return Some(header.height());

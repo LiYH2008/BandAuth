@@ -37,8 +37,7 @@ use canopus_target_private::{
 use crate::brand;
 
 const ROW_HEIGHT: i32 = 106;
-const COMPACT_ROW_HEIGHT: i32 = 96;
-const COMPACT_ROW_GAP: i32 = 16;
+const COMPACT_ROW_HEIGHT: i32 = 92;
 const ROW_GAP: i32 = 8;
 const PRO_HEADER_GAP: i32 = 4;
 const ROW_LOGO_INSET: i32 = 28;
@@ -113,11 +112,15 @@ impl RowCode {
             return;
         }
         let code = now.and_then(|second| entry.code(second).ok());
-        let grouped = code.as_ref().map(|code| group_row_code(code.as_str()));
-        set_label(
-            self.label,
-            grouped.as_ref().map_or(EMPTY_ROW_CODE, |code| code.as_str()),
-        );
+        let grouped = code
+            .as_ref()
+            .filter(|_| entry.algorithm != Algorithm::Steam)
+            .map(|code| group_row_code(code.as_str()));
+        let display = grouped
+            .as_deref()
+            .or_else(|| code.as_deref())
+            .unwrap_or(EMPTY_ROW_CODE);
+        set_label(self.label, display);
         self.counter = counter;
     }
 }
@@ -451,7 +454,7 @@ impl Screen {
         unsafe { lvx_set_hidden(self.notice, u32::from(!vault.is_empty() && !storage_error)) };
         if self.view == View::List {
             if !self.about_button_ready {
-                let row_pitch = self.row_pitch();
+                let row_pitch = self.row_height + ROW_GAP;
                 self.about_button_ready = band11::mount_list_about(
                     self.list,
                     self.list_area.w,
@@ -750,7 +753,7 @@ impl Screen {
         }
         unsafe { lvx_object_move_to_index(list, 0) };
         let width = self.list_area.w - 8;
-        let row_pitch = self.row_pitch();
+        let row_pitch = self.row_height + ROW_GAP;
         for (index, entry) in vault.iter().enumerate() {
             let area = Rect::new(4, index as i32 * row_pitch, width, self.row_height);
             let Some((card, code)) = mount_row(list, area, entry) else {
@@ -764,10 +767,6 @@ impl Screen {
         self.list = list;
         self.revision = revision;
         true
-    }
-
-    fn row_pitch(&self) -> i32 {
-        self.row_height + if self.band11 { COMPACT_ROW_GAP } else { ROW_GAP }
     }
 }
 
@@ -916,7 +915,7 @@ fn mount_page(
     } else {
         safe.w - 148
     };
-    let title_x = viewport.bounds().center_x() - title_width / 2;
+    let title_x = viewport.bounds().center_x() - title_width / 2 + i32::from(!redmi);
     row_label(
         surface,
         Rect::new(title_x, title_y, title_width, 32),
@@ -973,8 +972,8 @@ fn mount_row(parent: Obj, area: Rect, entry: &Entry) -> Option<(Obj, Obj)> {
                     COMPACT_ICON_SIZE,
                 ),
                 COMPACT_ROW_INSET + COMPACT_ICON_SIZE + 4,
-                15,
-                if long_compact_code { 47 } else { 43 },
+                13,
+                if long_compact_code { 45 } else { 41 },
                 COMPACT_ROW_INSET,
                 Font::Medium24,
                 if long_compact_code { 22 } else { 26 },
