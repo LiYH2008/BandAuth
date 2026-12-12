@@ -247,8 +247,17 @@ pub(super) fn reload_value(_object: Obj, _value: i32) {
     }
 }
 
-pub unsafe fn background(parent: Obj, width: i32, height: i32, color: u32, radius: u32) -> Obj {
+unsafe fn layout_container(parent: Obj) -> Obj {
     let object = unsafe { lvx_object_create(parent) };
+    #[cfg(all(feature = "band-11", not(target_arch = "wasm32")))]
+    if !object.is_null() {
+        unsafe { lvx_object_remove_style_all(object) };
+    }
+    object
+}
+
+pub unsafe fn background(parent: Obj, width: i32, height: i32, color: u32, radius: u32) -> Obj {
+    let object = unsafe { layout_container(parent) };
     if object.is_null() {
         return object;
     }
@@ -488,7 +497,7 @@ pub unsafe fn pager(parent: Obj, width: i32, height: i32) -> Obj {
 }
 
 pub unsafe fn page(parent: Obj, x: i32, width: i32, height: i32) -> Obj {
-    let object = unsafe { lvx_object_create(parent) };
+    let object = unsafe { layout_container(parent) };
     if object.is_null() {
         return object;
     }
