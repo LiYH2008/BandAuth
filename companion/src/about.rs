@@ -1,9 +1,8 @@
 use crate::astrobox::psys_host_v4::dialog;
 
 pub const APP_NAME: &str = env!("PLUGIN_NAME");
-pub const OPEN_EVENT: &str = "about-open";
 const BUILD_INFO_BUTTON: &str = "build-info";
-const BRAND_CREDIT: &str = "服务图标：Font Awesome Free Brands by Fonticons, Inc.（https://fontawesome.com；CC BY 4.0，图标已重新着色。）";
+const BRAND_CREDIT: &str = "服务图标来自 Stratum Auth，雨云除外。界面图标来自 Lucide。网页使用 AstroBox Plugin SDK v5。许可与署名见插件包。";
 
 pub async fn show() {
     let selection = show_alert(about_dialog()).await;
@@ -65,7 +64,7 @@ mod tests {
         let page = about_dialog();
         assert_eq!(page.title, "关于 BandAuth 管理器");
         assert!(page.content.starts_with("开发者：其核\n特别感谢：安龙\n"));
-        assert!(page.content.contains("CC BY 4.0"));
+        assert!(page.content.contains("Stratum Auth"));
         assert!(page.buttons.iter().any(|button| {
             button.id == BUILD_INFO_BUTTON && button.content == build_dialog().title
         }));

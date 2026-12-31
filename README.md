@@ -2,7 +2,7 @@
 
 # BandAuth
 
-在小米手环上查看双重验证代码，在 AstroBox 里导入和管理条目。**BandAuth** 是手环上的 Canopus 模块，负责生成验证码；**BandAuth 管理器**是配套的 AstroBox V2 插件。
+在小米手环上查看双重验证代码，在 AstroBox 里导入和管理条目。**BandAuth** 是手环上的 Canopus 模块，负责生成验证码；**BandAuth 管理器**是配套的 [AstroBox API Level 5](https://abox.run/docs/plugin-development/v5) 插件。
 
 ## 界面预览
 
@@ -21,9 +21,12 @@
 | 小米手环 11 | `4.100.179` | [BandAuth 1.0.0](https://raw.githubusercontent.com/qihe114514/BandAuth/refs/heads/astrobox-release/modules/BandAuth-11-1.0.0.canopus) |
 
 1. 按型号和固件安装并启用对应的手环模块。REDMI Watch 6 仅提供 DevBox 预览。
-2. 在 AstroBox V2 安装 BandAuth 管理器 1.0.0，连接手环。插件与手环模块需要配套使用；请以[官方插件源投稿](https://github.com/AstralSightStudios/AstroBox-NG-Plugin-Repo/pull/84)确认上架进度，[发布分支](https://github.com/qihe114514/BandAuth/tree/astrobox-release)提供市场所用文件。
-3. 点「添加 TOTP」，粘贴 `otpauth://` 链接，或选择 Google Authenticator 单批次迁移、Aegis 明文 JSON、2FAS 明文 JSON。插件自动识别格式、跳过手环上或本批次的重复条目，最多保存 32 条。
-4. 点「读取手环数据」可查看服务名称与图标、排序或多选删除；验证码在手环端查看。排序后点「保存排序」，顺序会保存到手环。
+2. 在支持 API Level 5 和 CanopusConnect 的 AstroBox 中导入本地构建的 `BandAuth-1.1.0.abp`，允许访问设备、发送和监听模块消息。手环模块继续使用 1.0.0。
+3. 连接手环，点「读取手环数据」。如果同时连接了多台设备，请选择目标手环。列表只显示服务名和图标，验证码在手环端查看。
+4. 在「添加 TOTP」中粘贴 `otpauth://` 链接或备份文本后点「添加到手环」，也可以点「选择文件」直接导入。支持 Google Authenticator 单批次迁移、Aegis 和 2FAS 明文 JSON，最大 512 KiB。自动跳过重复条目，手环最多保存 32 条。
+5. 点「排序」用箭头调整顺序，再点「保存排序」。点「多选」可勾选服务，删除前会弹出确认框。同步期间关闭页面不影响后端任务，重新打开可查看进度。未提交的文本、排序和勾选状态只保留在当前页面。
+
+旧版管理器 1.0.0 的上架记录见[官方插件源投稿](https://github.com/AstralSightStudios/AstroBox-NG-Plugin-Repo/pull/84)，市场文件见[发布分支](https://github.com/qihe114514/BandAuth/tree/astrobox-release)。
 
 支持标准 TOTP（SHA-1、SHA-256、SHA-512，6 位或 8 位，自定义周期）以及 Steam Guard 五位字母数字验证码。插件会补传能匹配的服务图标；无图标时手环显示服务名首字。
 
@@ -34,7 +37,7 @@
 ## 项目结构
 
 - `core/`：`no_std` TOTP、时钟锚点和设备同步协议。
-- `companion/`：AstroBox WASI 3 插件、自动识别导入与 CanopusConnect 手环管理。
+- `companion/`：AstroBox v5 组件插件。Rust 后端处理导入与 CanopusConnect 通信，`web/` 提供单文件网页界面。
 - `watch/bandtotp/`：BandAuth Canopus 手环模块、Aeris 原生页面与 DevBox 预览入口。
 
 ## 检查与构建
@@ -52,6 +55,16 @@ $hostTarget = (rustc -vV | Select-String '^host: ').ToString().Substring(6)
 cargo test --manifest-path companion/Cargo.toml --target $hostTarget
 cargo build --manifest-path companion/Cargo.toml --target wasm32-wasip2 --release
 ```
+
+打包 v5 插件需要 Node.js 20.19+（20.x）或 22.12+，以及 [PluginSystem 源码](https://github.com/AstralSightStudios/AstroBox-NG-Module-PluginSystem/tree/6910c2b12bc384f6603ac4b3f856460ec70859d6/sdk/v5)（本次使用 `6910c2b12bc384f6603ac4b3f856460ec70859d6`）。下例把 `PLUGIN_SYSTEM` 设为该源码的根目录。
+
+```bash
+rustup target add wasm32-wasip2
+npm ci --prefix "$PLUGIN_SYSTEM/sdk/v5"
+node companion/build-release.mjs "$PLUGIN_SYSTEM"
+```
+
+脚本在 `companion/target/abp/` 中准备组件和 SDK，由官方 `astrobox-pack` 内联网页，输出 `companion/target/BandAuth-1.1.0.abp`。更新插件时同步修改 `companion/Cargo.toml`、锁文件和 `manifest.json` 的版本。`companion/wit/` 引入 [AstroBox-Plugin-WIT](https://github.com/AstralSightStudios/AstroBox-Plugin-WIT/tree/571123672aa40ac2e22202872b7f191dd94c6675)，本地 `bandauth.wit` 在 `psys-world-v5` 基础上导出 CanopusConnect 消息回调。
 
 使用 Canopus CLI `0.2.1`、SDK 修订 `b12b70d35b74f7bfabb447517aa77afbc4dd2746`、Rust 目标 `thumbv8m.main-none-eabi`、Node.js 22.18 以上版本和 LLVM 的 `llvm-nm`、`llvm-objcopy`。发布时同步更新 `Cargo.toml` 和三份 Canopus 清单的版本号，并递增三份 Canopus 清单的 `version_code`。
 

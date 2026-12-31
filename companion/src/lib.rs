@@ -17,12 +17,13 @@ mod sync;
 
 wit_bindgen::generate!({
     path: "wit",
-    world: "psys-world-v4-canopusconnect",
+    world: "bandauth",
     generate_all,
 });
 
-use astrobox::psys_host_v4::{canopusconnect as host_connect, device, dialog, timer, ui};
-use exports::astrobox::psys_plugin_v4::{canopusconnect, event, lifecycle};
+use astrobox::psys_host_v4::{canopusconnect as host_connect, device, dialog, timer};
+use exports::astrobox::{psys_plugin_v4::canopusconnect, psys_web_v5::backend};
+use screen::Action;
 use sync::{Failure, Next, Operation, Pending, Step};
 
 const MODULE_NAME: &str = "bandauth";
@@ -43,6 +44,7 @@ struct Target {
 
 #[derive(Clone)]
 struct Snapshot {
+    token: u32,
     id: u64,
     labels: Vec<String>,
 }
@@ -53,27 +55,27 @@ struct AppState {
     choices: Vec<Target>,
     selected_device: String,
     snapshot: Option<Snapshot>,
-    selecting: bool,
-    selection: u32,
-    order: Option<Vec<u8>>,
-    draft: String,
-    draft_epoch: u32,
-    draft_too_large: bool,
+    revision: u64,
+    imported: u32,
+    upload: Option<screen::Upload>,
+    queued: Option<(u64, Action)>,
     message: String,
     read_notice: String,
     clear_draft_on_success: bool,
     error: bool,
     busy: bool,
     pending: Option<Pending>,
-    render_id: String,
 }
 
 impl AppState {
     fn clear_list(&mut self) {
         self.snapshot = None;
-        self.selecting = false;
-        self.selection = 0;
-        self.order = None;
+    }
+
+    fn disconnect(&mut self) {
+        self.clear_list();
+        self.target = None;
+        self.set_status("手环已断开。重新连接后请读取手环数据。", true);
     }
 
     fn set_status(&mut self, message: impl Into<String>, error: bool) {
@@ -84,52 +86,38 @@ impl AppState {
 
 struct Plugin;
 
-impl lifecycle::Guest for Plugin {
-    async fn on_load() {}
-}
-
-impl event::Guest for Plugin {
-    async fn on_event(event_type: event::EventType, payload: String) -> String {
-        if event_type == event::EventType::Timer {
-            handle_timer_event(&payload).await;
-        }
-        String::new()
+impl backend::Guest for Plugin {
+    async fn on_load() -> Result<(), String> {
+        Ok(())
     }
 
-    async fn on_ui_event(id: String, event: ui::Event, payload: String) -> String {
-        if matches!(event, ui::Event::Input | ui::Event::Change) {
-            if let Some(value) = input_value(&payload) {
+    async fn on_event(kind: backend::EventType, payload: String) {
+        match kind {
+            backend::EventType::Timer => handle_timer_event(&payload).await,
+            backend::EventType::DeviceAction => {
+                let Ok(event) = serde_json::from_str::<Value>(&payload) else {
+                    return;
+                };
                 let mut state = lock_state();
-                if !state.busy {
-                    match id.as_str() {
-                        "import-text" => {
-                            state.draft_too_large = value.len() > formats::MAX_IMPORT_BYTES;
-                            state.draft = if state.draft_too_large {
-                                String::new()
-                            } else {
-                                value
-                            };
-                        }
-                        "select-device" if state.choices.iter().any(|item| item.addr == value) => {
-                            state.selected_device = value;
-                        }
-                        _ => {}
-                    }
+                // In-flight writes must still resolve through their acknowledgement or timeout.
+                if !state.busy
+                    && event["action"] == "disconnected"
+                    && state
+                        .target
+                        .as_ref()
+                        .is_some_and(|t| event["addr"] == t.addr)
+                {
+                    state.disconnect();
+                    drop(state);
+                    screen::publish();
                 }
             }
-        } else if event == ui::Event::Click {
-            handle_click(&id).await;
+            _ => {}
         }
-        String::new()
     }
 
-    async fn on_ui_render(element_id: String) {
-        lock_state().render_id = element_id.clone();
-        render(&element_id);
-    }
-
-    async fn on_card_render(card_id: String) {
-        render(&card_id);
+    async fn on_web_request(method: String, payload: String) -> Result<String, String> {
+        screen::request(&method, &payload)
     }
 }
 
@@ -153,160 +141,25 @@ impl canopusconnect::Guest for Plugin {
     }
 }
 
-async fn handle_click(id: &str) {
-    if id == about::OPEN_EVENT {
-        about::show().await;
-        return;
-    }
-    let action = {
-        let mut state = lock_state();
-        if state.busy {
-            return;
+async fn run(action: Action) {
+    let result = match action {
+        Action::Read(chosen) => read_device(chosen).await,
+        Action::Import(text) => append_entries(text).await,
+        Action::Delete(mask) => delete_entries(mask).await,
+        Action::Reorder(order) => reorder_entries(order).await,
+        Action::About => {
+            about::show().await;
+            Ok(None)
         }
-        let (action, message) = match id {
-            "read" | "read-selected" => (true, "正在检查手环连接…"),
-            "import-submit" | "import-file"
-                if state.snapshot.is_some() && !state.selecting && state.order.is_none() =>
-            {
-                (true, "")
-            }
-            "delete-selected" if state.selecting && state.selection != 0 => (true, ""),
-            "reorder-start" if !state.selecting && state.order.is_none() => {
-                let Some(list) = &state.snapshot else {
-                    return;
-                };
-                if list.labels.len() < 2 {
-                    return;
-                }
-                state.order = Some((0..list.labels.len() as u8).collect());
-                (false, "")
-            }
-            "reorder-cancel" if state.order.is_some() => {
-                state.order = None;
-                (false, "")
-            }
-            "reorder-save" if state.order.as_deref().is_some_and(order_changed) => {
-                (true, "正在保存手环排序…")
-            }
-            _ if state.order.is_some() => {
-                let Some((snapshot, index, up)) = move_request(id) else {
-                    return;
-                };
-                if !state.snapshot.as_ref().is_some_and(|list| list.id == snapshot) {
-                    return;
-                }
-                let order = state.order.as_mut().unwrap();
-                let Some(position) = order.iter().position(|&item| item == index) else {
-                    return;
-                };
-                let adjacent = if up {
-                    position.checked_sub(1)
-                } else {
-                    Some(position + 1)
-                };
-                let Some(adjacent) = adjacent.filter(|&item| item < order.len()) else {
-                    return;
-                };
-                order.swap(position, adjacent);
-                (false, "")
-            }
-            "select-mode"
-                if state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|list| !list.labels.is_empty()) =>
-            {
-                state.selecting = !state.selecting;
-                state.selection = 0;
-                (false, "")
-            }
-            "select-all" if state.selecting => {
-                if let Some(list) = &state.snapshot {
-                    let mask = all_entries(list.labels.len());
-                    state.selection = if state.selection == mask { 0 } else { mask };
-                }
-                (false, "")
-            }
-            "cancel-device" => {
-                state.choices.clear();
-                state.selected_device.clear();
-                state.set_status("", false);
-                (false, "")
-            }
-            _ if state.selecting => {
-                if let Some((snapshot, index)) = card_selection(id)
-                    && state
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|list| snapshot == list.id && index < list.labels.len())
-                {
-                    state.selection ^= 1 << index;
-                }
-                (false, "")
-            }
-            _ => return,
-        };
-        if action {
-            state.busy = true;
-            state.set_status(message, false);
-        }
-        action
-    };
-    if !action {
-        rerender();
-        return;
-    }
-    rerender();
-    let result = match id {
-        "read" | "read-selected" => read_device(id == "read-selected").await,
-        "import-submit" | "import-file" => append_entries(id == "import-file").await,
-        "delete-selected" => delete_entries().await,
-        "reorder-save" => reorder_entries().await,
-        _ => unreachable!(),
     };
     match result {
         Ok(Some(operation)) => start_sync(operation).await,
         Ok(None) => {
             lock_state().busy = false;
-            rerender();
+            screen::publish();
         }
         Err(error) => fail_local(error),
     }
-}
-
-fn input_value(payload: &str) -> Option<String> {
-    let json: Value = serde_json::from_str(payload).ok()?;
-    json.get("value")
-        .or_else(|| json.get("target")?.get("value"))
-        .and_then(Value::as_str)
-        .or_else(|| json.as_str())
-        .map(str::to_owned)
-}
-
-fn card_selection(id: &str) -> Option<(u64, usize)> {
-    let (snapshot, index) = id.strip_prefix("entry-")?.split_once('-')?;
-    Some((snapshot.parse().ok()?, index.parse().ok()?))
-}
-
-fn move_request(id: &str) -> Option<(u64, u8, bool)> {
-    let (direction, rest) = id.strip_prefix("reorder-")?.split_once('-')?;
-    let up = match direction {
-        "up" => true,
-        "down" => false,
-        _ => return None,
-    };
-    let (snapshot, index) = rest.split_once('-')?;
-    Some((snapshot.parse().ok()?, index.parse().ok()?, up))
-}
-
-fn order_changed(order: &[u8]) -> bool {
-    order.iter().copied().ne(0..order.len() as u8)
-}
-
-fn all_entries(count: usize) -> u32 {
-    u32::MAX
-        .checked_shr((MAX_ENTRIES - count) as u32)
-        .unwrap_or(0)
 }
 
 fn next_tx() -> u32 {
@@ -381,15 +234,17 @@ async fn require_connection(addr: &str) -> Result<(), String> {
         Ok(())
     } else {
         let mut state = lock_state();
-        state.clear_list();
-        state.target = None;
-        Err("手环已断开。重新连接后请读取手环数据。".to_owned())
+        state.disconnect();
+        Err(state.message.clone())
     }
 }
 
-async fn append_entries(from_file: bool) -> Result<Option<Pending>, String> {
+async fn append_entries(text: Option<String>) -> Result<Option<Pending>, String> {
     let (target, list) = current_band()?;
-    let bytes = if from_file {
+    let from_file = text.is_none();
+    let bytes = if let Some(text) = text {
+        text.into_bytes()
+    } else {
         match dialog::pick_file(
             dialog::PickConfig {
                 read: true,
@@ -408,15 +263,6 @@ async fn append_entries(from_file: bool) -> Result<Option<Pending>, String> {
             Ok(_) => return Ok(None),
             Err(_) => return Err("未导入文件。请检查所选文件后重试。".to_owned()),
         }
-    } else {
-        let state = lock_state();
-        if state.draft_too_large {
-            return Err("粘贴内容超过 512 KiB。".to_owned());
-        }
-        if state.draft.trim().is_empty() {
-            return Err("请先粘贴 TOTP 链接或备份文本。".to_owned());
-        }
-        state.draft.as_bytes().to_vec()
     };
     let entries = formats::auto_import(&bytes)?;
     unix_time_ms()?;
@@ -427,12 +273,8 @@ async fn append_entries(from_file: bool) -> Result<Option<Pending>, String> {
     Ok(Some(pending))
 }
 
-async fn delete_entries() -> Result<Option<Pending>, String> {
+async fn delete_entries(mask: u32) -> Result<Option<Pending>, String> {
     let (target, list) = current_band()?;
-    let mask = lock_state().selection;
-    if mask == 0 || mask & !all_entries(list.labels.len()) != 0 {
-        return Err("没有可删除的选中项。".to_owned());
-    }
     let result = dialog::show_dialog(
         dialog::DialogType::Alert,
         dialog::DialogStyle::System,
@@ -465,11 +307,15 @@ async fn delete_entries() -> Result<Option<Pending>, String> {
     Ok(Some(Pending::delete(target.addr, next_tx(), list.id, mask)))
 }
 
-async fn reorder_entries() -> Result<Option<Pending>, String> {
+async fn reorder_entries(order: Vec<u8>) -> Result<Option<Pending>, String> {
     let (target, list) = current_band()?;
-    let order = lock_state().order.clone().ok_or("没有待保存的排序。")?;
     require_connection(&target.addr).await?;
-    Ok(Some(Pending::reorder(target.addr, next_tx(), list.id, &order)))
+    Ok(Some(Pending::reorder(
+        target.addr,
+        next_tx(),
+        list.id,
+        &order,
+    )))
 }
 
 fn fail_local(error: String) {
@@ -478,7 +324,7 @@ fn fail_local(error: String) {
         state.busy = false;
         state.set_status(error, true);
     }
-    rerender();
+    screen::publish();
 }
 
 async fn start_sync(pending: Pending) {
@@ -506,7 +352,7 @@ async fn drive_sync(mut tx: u32, mut next: Next) {
         match next {
             Next::Wait => return,
             Next::Send => {
-                let (addr, frame) = {
+                let (addr, frame, changed) = {
                     let mut state = lock_state();
                     let Some(pending) = state.pending.as_mut().filter(|item| item.tx == tx) else {
                         return;
@@ -514,8 +360,9 @@ async fn drive_sync(mut tx: u32, mut next: Next) {
                     let frame = pending.start_send(unix_time_ms);
                     let addr = pending.addr.clone();
                     let progress = pending.progress();
+                    let changed = state.message != progress;
                     state.set_status(progress, false);
-                    (addr, frame)
+                    (addr, frame, changed)
                 };
                 let frame = match frame {
                     Ok(Some(frame)) => frame,
@@ -525,7 +372,9 @@ async fn drive_sync(mut tx: u32, mut next: Next) {
                         return;
                     }
                 };
-                rerender();
+                if changed {
+                    screen::publish();
+                }
                 let failed = host_connect::send(
                     addr,
                     MODULE_NAME.to_owned(),
@@ -567,6 +416,7 @@ async fn finish_sync(tx: u32, result: Result<(), String>) -> Option<u32> {
                 let (icons, warning) = pending.icon_notice();
                 state.set_status(notice + &icons, warning);
                 state.snapshot = Some(Snapshot {
+                    token: tx,
                     id: pending.snapshot,
                     labels: pending.labels,
                 });
@@ -587,8 +437,7 @@ async fn finish_sync(tx: u32, result: Result<(), String>) -> Option<u32> {
                 state.read_notice = match operation {
                     Operation::Append(count) => {
                         if clear_draft {
-                            state.draft.clear();
-                            state.draft_epoch = state.draft_epoch.wrapping_add(1);
+                            state.imported = state.imported.wrapping_add(1);
                         }
                         let skipped = pending.duplicates;
                         let added = count - skipped;
@@ -615,7 +464,7 @@ async fn finish_sync(tx: u32, result: Result<(), String>) -> Option<u32> {
     };
     let _ = host_connect::unlisten(addr, MODULE_NAME.to_owned()).await;
     lock_state().busy = false;
-    rerender();
+    screen::publish();
     None
 }
 
@@ -623,14 +472,24 @@ async fn handle_timer_event(payload: &str) {
     let Ok(value) = serde_json::from_str::<Value>(payload) else {
         return;
     };
-    if value.get("kind").and_then(Value::as_str) != Some("timeout")
-        || value.get("payload").and_then(Value::as_str) != Some(sync::TIMEOUT_PAYLOAD)
-    {
+    if value["kind"] != "timeout" {
         return;
     }
-    let Some(timer_id) = value.get("timerId").and_then(Value::as_u64) else {
+    let Some(timer_id) = value["timerId"].as_u64() else {
         return;
     };
+    match value["payload"].as_str() {
+        Some(screen::START) => {
+            let queued = lock_state().queued.take_if(|(id, _)| *id == timer_id);
+            if let Some((_, action)) = queued {
+                run(action).await;
+            }
+            return;
+        }
+        Some(screen::EXPIRE) => return screen::expire(timer_id),
+        Some(sync::TIMEOUT_PAYLOAD) => {}
+        _ => return,
+    }
     let action = lock_state()
         .pending
         .as_mut()
@@ -645,7 +504,8 @@ fn sync_error(error: Failure) -> String {
 
     match error {
         Failure::Unconfirmed {
-            step: Step::Reorder, ..
+            step: Step::Reorder,
+            ..
         } => "手环未确认排序。请重新读取列表；如果仍不生效，请更新手环模块。",
         Failure::Device {
             status: ACK_STALE | ACK_NO_TRANSACTION,
@@ -691,18 +551,6 @@ fn lock_state() -> MutexGuard<'static, AppState> {
     STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn rerender() {
-    let id = lock_state().render_id.clone();
-    if !id.is_empty() {
-        render(&id);
-    }
-}
-
-fn render(id: &str) {
-    let view = screen::View::from(&*lock_state());
-    ui::render(id, screen::render(view));
 }
 
 export!(Plugin);
