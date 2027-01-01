@@ -1,0 +1,6 @@
+package astrobox:main;
+
+world bandauth {
+    include psys-world-v5;
+    export astrobox:psys-plugin-v4/canopusconnect;
+}

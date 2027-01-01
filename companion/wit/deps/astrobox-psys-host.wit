@@ -460,3 +460,15 @@ interface watchface {
 interface i18n {
     load-json: func(content: string) -> future<result>;
 }
+
+/// 当前插件的持久化键值。值是 JSON 文本，缺失的键返回 none，JSON null 返回 some("null")。
+/// 键最多 256 个 UTF-8 字节，单个值最多 128 KB，每个插件的键值文件最多 1 MB。
+/// 文件存入 WASI 的 /data，可丢弃的缓存存入 /cache。clear 只清除键值。
+interface storage {
+    get: func(key: string) -> result<option<string>, string>;
+    set: func(key: string, value: string) -> result<_, string>;
+    remove: func(key: string) -> result<_, string>;
+    has: func(key: string) -> result<bool, string>;
+    keys: func() -> result<list<string>, string>;
+    clear: func() -> result<_, string>;
+}

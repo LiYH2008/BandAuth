@@ -1,5 +1,4 @@
-use base64::Engine;
-use std::{env, fs, path::Path};
+use std::{env, fs};
 
 fn main() {
     println!("cargo:rerun-if-changed=manifest.json");
@@ -23,46 +22,4 @@ fn main() {
     }
     let target = env::var("TARGET").expect("Cargo compilation target");
     println!("cargo:rustc-env=PLUGIN_BUILD_TARGET={target}");
-    build_icons();
-}
-
-fn build_icons() {
-    let assets = Path::new("../watch/bandtotp/assets");
-    let mark = assets.join("bandtotp-mark.bin");
-    println!("cargo:rerun-if-changed={}", mark.display());
-    let source = format!("const APP_MARK: &str = {:?};\n", icon(&mark));
-    fs::write(
-        Path::new(&env::var_os("OUT_DIR").unwrap()).join("brand_icons.rs"),
-        source,
-    )
-    .unwrap();
-}
-
-fn icon(path: &Path) -> String {
-    let bytes = fs::read(path).unwrap();
-    let width = u16::from_le_bytes([bytes[4], bytes[5]]);
-    let height = u16::from_le_bytes([bytes[6], bytes[7]]);
-    assert_eq!(bytes[1], 0x10, "expected ARGB8888: {path:?}");
-    assert_eq!(
-        bytes.len() - 12,
-        usize::from(width) * usize::from(height) * 4
-    );
-    let rgba: Vec<_> = bytes[12..]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
-        .collect();
-    let mut output = Vec::new();
-    let mut encoder = png::Encoder::new(&mut output, u32::from(width), u32::from(height));
-    encoder.set_color(png::ColorType::Rgba);
-    encoder
-        .write_header()
-        .unwrap()
-        .write_image_data(&rgba)
-        .unwrap();
-    format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(output)
-    )
 }

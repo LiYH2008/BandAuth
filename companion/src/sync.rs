@@ -278,7 +278,10 @@ impl Pending {
                 Reply::Status(status)
             }
             (Step::Commit | Step::Delete | Step::Reorder, wire::Message::Ack { tx, status })
-                if self.tx == tx => Reply::Status(status),
+                if self.tx == tx =>
+            {
+                Reply::Status(status)
+            }
             (Step::List(_), wire::Message::Ack { tx, status })
                 if self.tx == tx && status != ACK_OK =>
             {
@@ -315,8 +318,15 @@ impl Pending {
             self.phase = Phase::Ready;
             Next::Send
         } else if let Step::Icon { index, part } = self.step {
-            let reason = if send_failed { "发送失败" } else { "手环未确认" };
-            self.icon_error = Some(format!("第 {} 项图标第 {part} 包{reason}，已停止补发", index + 1));
+            let reason = if send_failed {
+                "发送失败"
+            } else {
+                "手环未确认"
+            };
+            self.icon_error = Some(format!(
+                "第 {} 项图标第 {part} 包{reason}，已停止补发",
+                index + 1
+            ));
             self.finish(Ok(()))
         } else {
             self.finish(Err(Failure::Unconfirmed {
@@ -399,7 +409,10 @@ impl Pending {
         if self.count == 0 {
             return (String::new(), false);
         }
-        let mut summary = format!("图标：手环已保存 {}，已有 {}，未匹配 {}。", self.uploaded, self.cached, self.unmatched);
+        let mut summary = format!(
+            "图标：手环已保存 {}，已有 {}，未匹配 {}。",
+            self.uploaded, self.cached, self.unmatched
+        );
         if let Some(error) = &self.icon_error {
             summary.push_str(error);
         }
@@ -414,7 +427,8 @@ impl Pending {
                 continue;
             }
             if crate::icons::resolve(&self.custom_icons, issuer).is_none()
-                && let Some(png) = crate::icons::load_cached(crate::icons::CACHE.as_ref(), &self.addr, issuer)
+                && let Some(png) =
+                    crate::icons::load_cached(crate::icons::CACHE.as_ref(), &self.addr, issuer)
             {
                 self.custom_icons.insert(issuer.clone(), png);
             }
@@ -443,7 +457,9 @@ impl Pending {
             match (status, part) {
                 (icons::PRESENT, 0) => self.cached += 1,
                 (icons::PRESENT, _) => self.uploaded += 1,
-                _ => self.icon_error = Some(format!("第 {} 项图标第 {part} 包被手环拒绝", index + 1)),
+                _ => {
+                    self.icon_error = Some(format!("第 {} 项图标第 {part} 包被手环拒绝", index + 1))
+                }
             }
             return self.probe_icon(index + 1);
         }
@@ -744,7 +760,9 @@ mod tests {
         let text = format!(
             "otpauth://totp/Before%3Ademo?secret={encoded}\notpauth://totp/Two%3Ademo?secret={other}\notpauth://totp/Three%3Ademo?secret={third}"
         );
-        let entries = crate::formats::auto_import(text.as_bytes()).unwrap().entries;
+        let entries = crate::formats::auto_import(text.as_bytes())
+            .unwrap()
+            .entries;
         let mut receiver = SyncReceiver::new();
         assert!(receiver.load(|vault| vault.push(entries[0].clone()).is_ok()));
         let mut now = 0;
@@ -783,7 +801,10 @@ mod tests {
             Ok(())
         );
         let mut reordered = Pending::read("band".to_owned(), 94);
-        assert_eq!(transfer(&mut reordered, &mut receiver, &mut now, no_write), Ok(()));
+        assert_eq!(
+            transfer(&mut reordered, &mut receiver, &mut now, no_write),
+            Ok(())
+        );
         assert_eq!(reordered.labels, ["Three", "Before", "Two"]);
 
         let mut delete = Pending::delete("band".to_owned(), 95, reordered.snapshot, 0b101);

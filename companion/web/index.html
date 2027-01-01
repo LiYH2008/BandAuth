@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BandAuth 管理器</title>
+  <script>
+    (() => {
+      const mode = window.__ASTROBOX_WEB_APPEARANCE__;
+      document.documentElement.dataset.theme = mode === 'light' || mode === 'dark'
+        ? mode : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    })();
+  </script>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./main.js"></script>
+</head>
+<body>
+  <main>
+    <fieldset id="panel" disabled>
+      <header class="row">
+        <img src="../icon.png" width="36" height="36" alt="">
+        <h1>BandAuth</h1>
+        <button class="plain" id="about">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></svg>关于
+        </button>
+      </header>
+      <section class="band">
+        <div class="row">
+          <svg class="watch" viewBox="0 0 40 64" aria-hidden="true">
+            <path d="M10 16 13 2h14l3 14m0 32-3 14H13l-3-14"/>
+            <rect x="6" y="10" width="28" height="44" rx="12"/>
+            <path class="sand" d="M12 24l12-4c2 7-3 9-4 12s7 1 8 8l-12 4c-2-7 3-9 4-12s-7-1-8-8Z"/>
+          </svg>
+          <div class="grow">
+            <h2 id="device">正在连接 AstroBox…</h2>
+            <p id="hint"></p>
+          </div>
+          <button id="read" class="primary">读取手环数据</button>
+        </div>
+        <div class="row" id="chooser" hidden>
+          <select id="devices" aria-label="已连接的设备"></select>
+          <button id="cancelDevice">取消</button>
+          <button id="choose" class="primary">读取所选手环</button>
+        </div>
+        <p id="status" role="status" hidden></p>
+      </section>
+      <div class="columns">
+        <section id="services">
+          <div class="row toolbar">
+            <h2 id="listTitle">手环上的 TOTP</h2>
+            <button id="sort" hidden>排序</button>
+            <button id="select" hidden>多选</button>
+            <button id="cancel" hidden>取消</button>
+            <button id="save" class="primary" hidden>保存排序</button>
+            <button id="all" hidden>全选</button>
+            <button id="remove" class="danger" hidden>删除</button>
+          </div>
+          <p id="empty">读取后可查看服务、调整顺序或批量删除。</p>
+          <ol id="entries"></ol>
+        </section>
+        <section id="add">
+          <div class="row toolbar">
+            <h2><label for="text">添加 TOTP</label></h2>
+            <button class="plain" id="clear" hidden>清空</button>
+          </div>
+          <textarea id="text" rows="4" placeholder="粘贴 otpauth:// 链接或备份文本" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+          <p>支持 Google Authenticator 单批次迁移、Aegis 和 2FAS 明文备份，最大 512 KiB。</p>
+          <div class="row actions">
+            <button id="file">
+              <svg viewBox="0 0 24 24"><path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v1M3 19l3-8h16l-3 9H4Z"/></svg>选择文件
+            </button>
+            <button id="submit" class="primary">添加到手环</button>
+          </div>
+        </section>
+      </div>
+    </fieldset>
+    <footer>
+      <svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M7 11V8a5 5 0 0 1 10 0v3"/></svg>
+      <span>验证码仅在手环上显示。手环以明文保存密钥，请妥善保管设备和备份。</span>
+    </footer>
+  </main>
+</body>
+</html>

@@ -20,7 +20,12 @@ pub(crate) fn load_cached(root: &std::path::Path, device: &str, issuer: &str) ->
     Some(png.into())
 }
 
-pub(crate) fn save_cached(root: &std::path::Path, device: &str, issuer: &str, png: &[u8]) -> std::io::Result<()> {
+pub(crate) fn save_cached(
+    root: &std::path::Path,
+    device: &str,
+    issuer: &str,
+    png: &[u8],
+) -> std::io::Result<()> {
     std::fs::create_dir_all(root)?;
     let path = cache_path(root, device, issuer);
     let temp = path.with_extension("tmp");
